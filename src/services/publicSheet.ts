@@ -1,84 +1,74 @@
 import { Question, ExamPaper, Exam, SheetTableSchema, ReadSpreadsheetResult, SubjectId, CategoryItem, AuditLog, UserProfile, RoleItem, AuthLoginResult } from '@/types';
-import { assignedExam } from '@/services/mockExamData';
+import { INITIAL_QUESTIONS, INITIAL_EXAM_PAPERS } from '@/data/initialData';
 import { formatSheetTimestamp } from '@/utils/formatters';
-import { formatOptionsToJsonObject, parseSheetOptionJson, extractSpreadsheetId } from '@/utils/sheetParser';
+import { formatOptionsToJsonObject, parseSheetOptionJson, extractSpreadsheetId, getOptionLetter } from '@/utils/sheetParser';
+import {
+  createGoogleSpreadsheet,
+  fetchSpreadsheetMetadata,
+  batchUpdateSpreadsheetRequests,
+  batchUpdateSpreadsheetValues,
+  appendSpreadsheetRowValues,
+} from '@/services/googleSheetClient';
 
 export const ASSIGNED_EXAM_ID = 'assigned-demo';
 
-export async function getAssignedExam(
-  examId: string,
-  extraExams: ExamPaper[] = [],
-  extraQuestions: Question[] = []
-): Promise<Exam | null> {
-  if (examId === ASSIGNED_EXAM_ID) return assignedExam;
-
-  // 試卷查表：優先使用線上試卷 (extraExams: Google Sheet)；若離線或線上無試卷，才讀取 data 內試卷 INITIAL_EXAM_PAPERS
-  const isOnline = typeof navigator !== 'undefined' ? navigator.onLine : true;
+function buildExamPaperMap(extraExams: ExamPaper[] = []): Map<string, ExamPaper> {
   const examMap = new Map<string, ExamPaper>();
-
+  for (const e of INITIAL_EXAM_PAPERS) {
+    if (e?.id) examMap.set(e.id, e);
+  }
   if (extraExams && extraExams.length > 0) {
     for (const e of extraExams) {
-      if (e?.id && !examMap.has(e.id)) {
-        examMap.set(e.id, e);
-      }
+      if (e?.id && !examMap.has(e.id)) examMap.set(e.id, e);
     }
   }
-
-  // 讀取離線公用題庫與考生自選組卷 (localStorage)
   if (typeof window !== 'undefined') {
     try {
       const customExams = JSON.parse(localStorage.getItem('quiz_custom_exams') || '[]');
       for (const e of customExams) {
-        if (e?.id && !examMap.has(e.id)) {
-          examMap.set(e.id, e);
-        }
+        if (e?.id && !examMap.has(e.id)) examMap.set(e.id, e);
       }
       const offlineCacheRaw = localStorage.getItem('offline_public_db_cache');
       if (offlineCacheRaw) {
         const offlineCache = JSON.parse(offlineCacheRaw);
         for (const e of offlineCache.publishedExams || []) {
-          if (e?.id && !examMap.has(e.id)) {
-            examMap.set(e.id, e);
-          }
+          if (e?.id && !examMap.has(e.id)) examMap.set(e.id, e);
         }
       }
-    } catch {}
+    } catch { }
   }
+  return examMap;
+}
 
-  const paper = examMap.get(examId);
-  if (!paper) return null;
-
-  // 題目資料庫查表：優先取線上題庫 (extraQuestions: 來自 Google Sheet) 或離線公用快照
+function buildQuestionMap(extraQuestions: Question[] = []): Map<string, Question> {
   const questionMap = new Map<string, Question>();
+  for (const q of INITIAL_QUESTIONS) {
+    if (q?.id) questionMap.set(q.id, q);
+  }
   if (extraQuestions && extraQuestions.length > 0) {
     for (const q of extraQuestions) {
-      if (q?.id && !questionMap.has(q.id)) {
-        questionMap.set(q.id, q);
-      }
+      if (q?.id && !questionMap.has(q.id)) questionMap.set(q.id, q);
     }
   }
-
-  // 若題庫為空，嘗試自離線公用快照與自建題庫載入
   if (typeof window !== 'undefined') {
     try {
       const customQuestions = JSON.parse(localStorage.getItem('quiz_custom_questions') || '[]');
       for (const q of customQuestions) {
-        if (q?.id && !questionMap.has(q.id)) {
-          questionMap.set(q.id, q);
-        }
+        if (q?.id && !questionMap.has(q.id)) questionMap.set(q.id, q);
       }
       const offlineCacheRaw = localStorage.getItem('offline_public_db_cache');
       if (offlineCacheRaw) {
         const offlineCache = JSON.parse(offlineCacheRaw);
         for (const q of offlineCache.questions || []) {
-          if (q?.id && !questionMap.has(q.id)) {
-            questionMap.set(q.id, q);
-          }
+          if (q?.id && !questionMap.has(q.id)) questionMap.set(q.id, q);
         }
       }
-    } catch {}
+    } catch { }
   }
+  return questionMap;
+}
 
+function resolveMatchedQuestions(paper: ExamPaper, questionMap: Map<string, Question>): Question[] {
   const questionIds = Array.from(new Set(paper.questionIds || []));
   let matchedQuestions: Question[] = [];
 
@@ -99,14 +89,26 @@ export async function getAssignedExam(
     matchedQuestions = Array.from(questionMap.values()).slice(0, paper.questionCount || 10);
   }
 
-  const optionLetters = ['A', 'B', 'C', 'D', 'E'];
   const seenIds = new Set<string>();
-  const uniqueMatchedQuestions = matchedQuestions.filter((q) => {
+  return matchedQuestions.filter((q) => {
     if (!q || !q.id) return false;
     if (seenIds.has(q.id)) return false;
     seenIds.add(q.id);
     return true;
   });
+}
+
+export async function getAssignedExam(
+  examId: string,
+  extraExams: ExamPaper[] = [],
+  extraQuestions: Question[] = []
+): Promise<Exam | null> {
+  const examMap = buildExamPaperMap(extraExams);
+  const paper = examMap.get(examId);
+  if (!paper) return null;
+
+  const questionMap = buildQuestionMap(extraQuestions);
+  const uniqueMatchedQuestions = resolveMatchedQuestions(paper, questionMap);
 
   const examQuestions = uniqueMatchedQuestions.map((q, idx) => {
     const rawOptions =
@@ -117,26 +119,27 @@ export async function getAssignedExam(
       type: (q.type === 'multiple' ? 'multiple' : 'single') as 'single' | 'multiple' | 'boolean',
       prompt: q.content || q.question || '',
       options: rawOptions.map((text, oIdx) => ({
-        id: optionLetters[oIdx] || String(oIdx + 1),
+        id: getOptionLetter(oIdx),
         text,
       })),
       points: q.points || 2,
       answer: q.correctAnswer || q.answer,
       explanation: q.explanation,
+      imageUrl: q.imageUrl || q.image_url,
     };
   });
 
   return {
     id: paper.id,
     title: paper.title,
-    subtitle: `${paper.subject} ・ ${examQuestions.length} 題 ・ ${paper.durationMinutes} 分鐘`,
+    subtitle: (paper as { subtitle?: string }).subtitle || (paper.id === ASSIGNED_EXAM_ID ? '公職考試 ・ 50 題 ・ 60 分鐘' : `${paper.subject} ・ ${examQuestions.length} 題 ・ ${paper.durationMinutes} 分鐘`),
     durationSec: (paper.durationMinutes || 60) * 60,
     passingScore: paper.passingScore || 60,
     questions: examQuestions,
   };
 }
 
-export { formatSheetTimestamp, formatOptionsToJsonObject, extractSpreadsheetId };
+export { formatSheetTimestamp, extractSpreadsheetId };
 export type { SheetTableSchema, ReadSpreadsheetResult, CategoryItem };
 
 export const DATABASE_TABLE_SCHEMAS: Record<string, SheetTableSchema> = {
@@ -155,6 +158,7 @@ export const DATABASE_TABLE_SCHEMAS: Record<string, SheetTableSchema> = {
       { key: 'last_login_at', label: 'last_login_at', desc: '最後登入時間' },
       { key: 'created_at', label: 'created_at', desc: '帳號建立時間' },
       { key: 'updated_at', label: 'updated_at', desc: '帳號資料更新時間' },
+      { key: 'current_session_id', label: 'current_session_id', desc: '目前有效登入 Session 識別碼' },
     ],
   },
   roles: {
@@ -185,6 +189,7 @@ export const DATABASE_TABLE_SCHEMAS: Record<string, SheetTableSchema> = {
       { key: 'updated_at', label: 'updated_at', desc: '更新時間' },
       { key: 'updated_by', label: 'updated_by', desc: '最後更新者 ID（外鍵關聯至 users.id）' },
       { key: 'time', label: 'time', desc: '題目作答時長 (分鐘)' },
+      { key: 'image_url', label: 'image_url', desc: '題目附圖網址 (Google Drive / 圖床 URL)' },
     ],
   },
   categories: {
@@ -243,9 +248,7 @@ export const DATABASE_TABLE_SCHEMAS: Record<string, SheetTableSchema> = {
   },
 };
 
-export const INITIAL_CATEGORIES_DATA: any[] = [];
-
-export const SUBJECT_TO_CATEGORY_ID: Record<string, number> = {};
+const INITIAL_CATEGORIES_DATA: CategoryItem[] = [];
 
 export const CATEGORY_ID_TO_SUBJECT: Record<number, SubjectId> = {};
 
@@ -266,6 +269,39 @@ export const SUBJECT_NAME_MAP: Record<string, SubjectId> = {
   '歷史': 'history',
 };
 
+/**
+ * 動態解析學科顯示名稱：
+ * 1. 優先比對 Google Sheet categories 表中對應的分類名稱（依 id 或 categories_name）
+ * 2. 查閱內建中英文映射
+ * 3. 忠實回傳原科目名稱（絕不強制降級為 'math'）
+ */
+export function getSubjectDisplayName(subjectId?: string | null, categories: CategoryItem[] = []): string {
+  if (!subjectId) return '未分類';
+  const cleanId = String(subjectId).trim();
+  if (!cleanId) return '未分類';
+
+  const matchedCat = categories.find(
+    (c) => String(c.id) === cleanId || c.categories_name === cleanId
+  );
+  if (matchedCat) return matchedCat.categories_name;
+
+  const builtinMap: Record<string, string> = {
+    chinese: '國文',
+    english: '英文',
+    math: '數學',
+    biology: '生物',
+    physics: '物理',
+    chemistry: '化學',
+    astronomy: '天文',
+    civics: '公民',
+    geography: '地理',
+    history: '歷史',
+  };
+  if (builtinMap[cleanId]) return builtinMap[cleanId];
+
+  return cleanId;
+}
+
 export const INITIAL_ROLES_DATA: RoleItem[] = [
   { id: 1, code: 'ADMIN', name: '管理員', description: '具備系統所有試題、試卷與資料庫管理最高權限', created_at: '2024-01-01 00:00:00' },
   { id: 2, code: 'USER', name: '用戶', description: '一般系統用戶，可瀏覽題庫、組卷及參加線上測驗', created_at: '2024-01-01 00:00:00' },
@@ -283,7 +319,7 @@ export function getEnvConfiguredSpreadsheetUrl(): string {
   const url =
     process.env.NEXT_PUBLIC_GOOGLE_SHEET_URL ||
     process.env.GOOGLE_SHEET_URL ||
-    (typeof import.meta !== 'undefined' ? (import.meta as any).env?.NEXT_PUBLIC_GOOGLE_SHEET_URL || (import.meta as any).env?.VITE_GOOGLE_SHEET_URL : '') ||
+    (typeof import.meta !== 'undefined' ? (import.meta as unknown as { env?: Record<string, string> }).env?.NEXT_PUBLIC_GOOGLE_SHEET_URL || (import.meta as unknown as { env?: Record<string, string> }).env?.VITE_GOOGLE_SHEET_URL : '') ||
     '';
   return url.trim();
 }
@@ -292,12 +328,12 @@ export function getEnvConfiguredScriptUrl(): string {
   const url =
     process.env.NEXT_PUBLIC_GOOGLE_SCRIPT_URL ||
     process.env.GOOGLE_SCRIPT_URL ||
-    (typeof import.meta !== 'undefined' ? (import.meta as any).env?.NEXT_PUBLIC_GOOGLE_SCRIPT_URL || (import.meta as any).env?.VITE_GOOGLE_SCRIPT_URL : '') ||
+    (typeof import.meta !== 'undefined' ? (import.meta as unknown as { env?: Record<string, string> }).env?.NEXT_PUBLIC_GOOGLE_SCRIPT_URL || (import.meta as unknown as { env?: Record<string, string> }).env?.VITE_GOOGLE_SCRIPT_URL : '') ||
     '';
   return url.trim();
 }
 
-export async function postToGasScript(payload: Record<string, any>): Promise<any> {
+export async function postToGasScript(payload: Record<string, unknown>): Promise<unknown> {
   const scriptUrl = getEnvConfiguredScriptUrl();
 
   // 1. 在瀏覽器端優先透過 Next.js BFF API (/api/sheet) 轉發，解決跨網域 CORS 與 302 重新導向問題
@@ -322,7 +358,7 @@ export async function postToGasScript(payload: Record<string, any>): Promise<any
         const errJson = await bffRes.json().catch(() => ({}));
         throw new Error(errJson.error || `BFF 轉發錯誤 (${bffRes.status})`);
       }
-    } catch (bffErr: any) {
+    } catch (bffErr) {
       if (!scriptUrl) {
         throw bffErr;
       }
@@ -380,49 +416,23 @@ export async function createFullDatabaseSpreadsheet(
     },
   }));
 
-  const createRes = await fetch('https://sheets.googleapis.com/v4/spreadsheets', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      properties: {
-        title,
-        locale: 'zh_TW',
-        autoRecalc: 'ON_CHANGE',
-      },
-      sheets: sheetsPayload,
-    }),
-  });
-
-  if (!createRes.ok) {
-    const errorData = await createRes.json().catch(() => ({}));
-    throw new Error(errorData.error?.message || `建立 Google 試算表失敗 (${createRes.status})`);
-  }
-
-  const createdData = await createRes.json();
-  const spreadsheetId = createdData.spreadsheetId;
-  const spreadsheetUrl = createdData.spreadsheetUrl || `https://docs.google.com/spreadsheets/d/${spreadsheetId}/edit`;
+  const { spreadsheetId, spreadsheetUrl } = await createGoogleSpreadsheet(
+    accessToken,
+    { title, sheets: sheetsPayload, autoRecalc: 'ON_CHANGE' },
+    '建立 Google 試算表'
+  );
 
   const batchData = generateBatchValues(spreadsheetUrl, currentQuestions, currentExams);
 
-  const writeRes = await fetch(
-    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchUpdate`,
-    {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        valueInputOption: 'USER_ENTERED',
-        data: batchData,
-      }),
-    }
-  );
-
-  if (!writeRes.ok) {
+  try {
+    await batchUpdateSpreadsheetValues(
+      accessToken,
+      spreadsheetId,
+      batchData,
+      'USER_ENTERED',
+      '初始化試算表資料'
+    );
+  } catch {
     console.warn('Initial data write returned warning, data may be partially filled.');
   }
 
@@ -443,7 +453,7 @@ function generateBatchValues(
 ) {
   const userHeaders = DATABASE_TABLE_SCHEMAS.users.columns.map((c) => c.label);
   const nowStr = formatSheetTimestamp();
-  const userRows: any[][] = [
+  const userRows: (string | number)[][] = [
     userHeaders,
     [
       1,
@@ -487,13 +497,13 @@ function generateBatchValues(
   ];
 
   const roleHeaders = DATABASE_TABLE_SCHEMAS.roles.columns.map((c) => c.label);
-  const roleRows: any[][] = [
+  const roleRows: (string | number)[][] = [
     roleHeaders,
     ...INITIAL_ROLES_DATA.map((r) => [r.id, r.code, r.name, r.description, r.created_at]),
   ];
 
   const testBankHeaders = DATABASE_TABLE_SCHEMAS.test_bank.columns.map((c) => c.label);
-  const testBankRows: any[][] = [
+  const testBankRows: (string | number)[][] = [
     testBankHeaders,
     ...questions.map((q, idx) => {
       const categoryId = q.categoryId || 0;
@@ -513,18 +523,19 @@ function generateBatchValues(
         q.updatedAt || nowStr,
         q.updatedBy || 1,
         q.time ?? 0,
+        q.imageUrl || q.image_url || '',
       ];
     }),
   ];
 
   const categoryHeaders = DATABASE_TABLE_SCHEMAS.categories.columns.map((c) => c.label);
-  const categoryRows: any[][] = [
+  const categoryRows: (string | number)[][] = [
     categoryHeaders,
   ];
 
   const publishedExams = exams.filter((e) => e.status === 'published');
   const pubHeaders = DATABASE_TABLE_SCHEMAS.quiz_bank_publish.columns.map((c) => c.label);
-  const pubRows: any[][] = [
+  const pubRows: (string | number)[][] = [
     pubHeaders,
     ...publishedExams.map((e, idx) => [
       idx + 1,
@@ -541,7 +552,7 @@ function generateBatchValues(
 
   const draftExams = exams.filter((e) => e.status === 'draft');
   const unpubHeaders = DATABASE_TABLE_SCHEMAS.quiz_bank_unpublish.columns.map((c) => c.label);
-  const unpubRows: any[][] = [
+  const unpubRows: (string | number)[][] = [
     unpubHeaders,
     ...draftExams.map((e, idx) => [
       idx + 1,
@@ -557,7 +568,7 @@ function generateBatchValues(
   ];
 
   const logHeaders = DATABASE_TABLE_SCHEMAS.log.columns.map((c) => c.label);
-  const logRows: any[][] = [
+  const logRows: (string | number)[][] = [
     logHeaders,
     ...auditLogs.map((l, idx) => [
       idx + 1,
@@ -573,7 +584,7 @@ function generateBatchValues(
   return [
     { range: 'users!A1:K', values: userRows },
     { range: 'roles!A1:E', values: roleRows },
-    { range: 'test_bank!A1:M', values: testBankRows },
+    { range: 'test_bank!A1:N', values: testBankRows },
     { range: 'categories!A1:E', values: categoryRows },
     { range: 'quiz_bank_publish!A1:I', values: pubRows },
     { range: 'quiz_bank_unpublish!A1:I', values: unpubRows },
@@ -620,15 +631,8 @@ export async function ensureSpreadsheetTablesExist(
   accessToken: string,
   spreadsheetId: string
 ): Promise<string[]> {
-  const metaRes = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}?includeGridData=false`, {
-    headers: { Authorization: `Bearer ${accessToken}` },
-  });
-  if (!metaRes.ok) {
-    const err = await metaRes.json().catch(() => ({}));
-    throw new Error(err.error?.message || `無法讀取試算表資訊 (${metaRes.status})`);
-  }
-  const metaData = await metaRes.json();
-  const existingTitles = new Set((metaData.sheets || []).map((s: any) => s.properties?.title));
+  const metaData = await fetchSpreadsheetMetadata(accessToken, spreadsheetId, '試算表資訊');
+  const existingTitles = new Set((metaData.sheets || []).map((s) => s.properties?.title || '').filter(Boolean));
 
   const targetSheets = [
     'users',
@@ -651,19 +655,7 @@ export async function ensureSpreadsheetTablesExist(
       },
     }));
 
-    const addRes = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}:batchUpdate`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({ requests }),
-    });
-
-    if (!addRes.ok) {
-      const err = await addRes.json().catch(() => ({}));
-      throw new Error(err.error?.message || `自動建立工作表失敗 (${addRes.status})`);
-    }
+    await batchUpdateSpreadsheetRequests(accessToken, spreadsheetId, requests, '自動建立工作表');
 
     // Write headers for newly created sheets (such as 'log')
     const headerData = missingSheets
@@ -771,261 +763,250 @@ export async function syncAllToSpreadsheet(
   };
 }
 
-function parseTableValuesToResult(
-  tableValuesMap: Record<string, any[][]>,
-  spreadsheetTitle: string
-): ReadSpreadsheetResult {
+type SheetRowValues = (string | number | boolean | null | undefined)[][];
+
+function parseCategoriesFromSheetRows(catRows: SheetRowValues): CategoryItem[] {
   const categories: CategoryItem[] = [];
-  const catRows = tableValuesMap['categories'] || [];
-  if (catRows.length > 1) {
-    for (let i = 1; i < catRows.length; i++) {
-      const row = catRows[i];
-      if (!row || row.length === 0 || !row[1]) continue;
-      const col0 = String(row[0] || '').trim().toLowerCase();
-      const col1 = String(row[1] || '').trim().toLowerCase();
-      if (col0 === 'id' || col1 === 'categories_name') continue;
+  if (!catRows || catRows.length <= 1) return categories;
 
-      categories.push({
-        id: Number(row[0]) || i,
-        categories_name: String(row[1] || '').trim(),
-        parent_id: Number(row[2]) || 0,
-        level: Number(row[3]) || 1,
-        sort_order: Number(row[4]) || i,
-      });
-    }
-    categories.sort((a, b) => a.sort_order - b.sort_order);
+  for (let i = 1; i < catRows.length; i++) {
+    const row = catRows[i];
+    if (!row || row.length === 0 || !row[1]) continue;
+    const col0 = String(row[0] || '').trim().toLowerCase();
+    const col1 = String(row[1] || '').trim().toLowerCase();
+    if (col0 === 'id' || col1 === 'categories_name') continue;
+
+    categories.push({
+      id: Number(row[0]) || i,
+      categories_name: String(row[1] || '').trim(),
+      parent_id: Number(row[2]) || 0,
+      level: Number(row[3]) || 1,
+      sort_order: Number(row[4]) || i,
+    });
   }
+  categories.sort((a, b) => a.sort_order - b.sort_order);
+  return categories;
+}
 
+function parseQuestionsFromSheetRows(
+  testBankRows: SheetRowValues,
+  categories: CategoryItem[] = []
+): Question[] {
   const questions: Question[] = [];
-  const testBankRows = tableValuesMap['test_bank'] || [];
-  if (testBankRows.length > 1) {
-    const headerRow = (testBankRows[0] || []).map((h) => String(h || '').trim().toLowerCase());
-    const findIdx = (names: string[], fallback: number) => {
-      const idx = headerRow.findIndex((h) => names.includes(h));
-      return idx >= 0 ? idx : fallback;
-    };
-    const idxTestId = findIdx(['test_id'], 1);
-    const idxQuestion = findIdx(['question'], 2);
-    const idxOption = findIdx(['option', 'options'], 3);
-    const idxAnswer = findIdx(['answer'], 4);
-    const idxExplanation = findIdx(['explanation'], 5);
-    const idxDifficulty = findIdx(['difficulty'], 6);
-    const idxScore = findIdx(['score'], 7);
-    const idxCategory = findIdx(['category_id'], 8);
-    const idxTags = findIdx(['taqs', 'tags'], 9);
-    const idxUpdatedAt = findIdx(['updated_at', 'update_time'], 10);
-    const idxUpdatedBy = findIdx(['updated_by', 'update_by'], 11);
-    const idxTime = headerRow.findIndex((h) => h === 'time' || h === 'duration');
+  if (!testBankRows || testBankRows.length <= 1) return questions;
 
-    for (let i = 1; i < testBankRows.length; i++) {
-      const row = testBankRows[i];
-      if (!row || row.length === 0 || !row[idxQuestion]) continue;
-      const col0 = String(row[0] || '').trim().toLowerCase();
-      const col1 = String(row[idxTestId] || '').trim().toLowerCase();
-      const col2 = String(row[idxQuestion] || '').trim().toLowerCase();
-      if (col0 === 'id' || col1 === 'test_id' || col2 === 'question') continue;
+  const headerRow = (testBankRows[0] || []).map((h) => String(h || '').trim().toLowerCase());
+  const findIdx = (names: string[], fallback: number) => {
+    const idx = headerRow.findIndex((h) => names.includes(h));
+    return idx >= 0 ? idx : fallback;
+  };
+  const idxTestId = findIdx(['test_id'], 1);
+  const idxQuestion = findIdx(['question'], 2);
+  const idxOption = findIdx(['option', 'options'], 3);
+  const idxAnswer = findIdx(['answer'], 4);
+  const idxExplanation = findIdx(['explanation'], 5);
+  const idxDifficulty = findIdx(['difficulty'], 6);
+  const idxScore = findIdx(['score'], 7);
+  const idxCategory = findIdx(['category_id'], 8);
+  const idxTags = findIdx(['taqs', 'tags'], 9);
+  const idxUpdatedAt = findIdx(['updated_at', 'update_time'], 10);
+  const idxUpdatedBy = findIdx(['updated_by', 'update_by'], 11);
+  const idxTime = headerRow.findIndex((h) => h === 'time' || h === 'duration');
+  const idxImageUrl = headerRow.findIndex((h) => h === 'image_url' || h === 'imageurl' || h === 'img_url' || h === 'image');
 
-      const testId = String(row[idxTestId] || row[0] || `Q-IMPORT-${i}`).trim();
-      const content = String(row[idxQuestion] || '').trim();
-      const { options: parsedOptions, optionsMap: parsedOptionsMap } = parseSheetOptionJson(row[idxOption]);
+  for (let i = 1; i < testBankRows.length; i++) {
+    const row = testBankRows[i];
+    if (!row || row.length === 0 || !row[idxQuestion]) continue;
+    const col0 = String(row[0] || '').trim().toLowerCase();
+    const col1 = String(row[idxTestId] || '').trim().toLowerCase();
+    const col2 = String(row[idxQuestion] || '').trim().toLowerCase();
+    if (col0 === 'id' || col1 === 'test_id' || col2 === 'question') continue;
 
-      const answer = String(row[idxAnswer] || '').trim();
-      const explanation = String(row[idxExplanation] || '').trim();
+    const testId = String(row[idxTestId] || row[0] || `Q-IMPORT-${i}`).trim();
+    const content = String(row[idxQuestion] || '').trim();
+    const { options: parsedOptions, optionsMap: parsedOptionsMap } = parseSheetOptionJson(row[idxOption]);
 
-      const diffNum = parseFloat(String(row[idxDifficulty]));
-      let difficulty: 'easy' | 'medium' | 'hard' = 'medium';
-      let difficultyScore: number = 3;
+    const answer = String(row[idxAnswer] || '').trim();
+    const explanation = String(row[idxExplanation] || '').trim();
 
-      if (!isNaN(diffNum)) {
-        difficultyScore = diffNum;
-        if (diffNum >= 4.0) difficulty = 'hard';
-        else if (diffNum >= 2.5) difficulty = 'medium';
-        else difficulty = 'easy';
+    const diffNum = parseFloat(String(row[idxDifficulty]));
+    let difficulty: 'easy' | 'medium' | 'hard' = 'medium';
+    let difficultyScore: number = 3;
+
+    if (!isNaN(diffNum)) {
+      difficultyScore = diffNum;
+      if (diffNum >= 4.0) difficulty = 'hard';
+      else if (diffNum >= 2.5) difficulty = 'medium';
+      else difficulty = 'easy';
+    } else {
+      const diffLower = String(row[idxDifficulty] || 'medium').toLowerCase();
+      if (diffLower === 'hard') {
+        difficulty = 'hard';
+        difficultyScore = 4;
+      } else if (diffLower === 'easy') {
+        difficulty = 'easy';
+        difficultyScore = 2;
       } else {
-        const diffLower = String(row[idxDifficulty] || 'medium').toLowerCase();
-        if (diffLower === 'hard') {
-          difficulty = 'hard';
-          difficultyScore = 4;
-        } else if (diffLower === 'easy') {
-          difficulty = 'easy';
-          difficultyScore = 2;
-        } else {
-          difficulty = 'medium';
-          difficultyScore = 3;
-        }
+        difficulty = 'medium';
+        difficultyScore = 3;
       }
+    }
 
-      const points = Number(row[idxScore]) || 10;
-      const catId = Number(row[idxCategory]) || 3;
-      const subjectId = CATEGORY_ID_TO_SUBJECT[catId] || 'math';
-      const rawTags = String(row[idxTags] || '');
-      const tags = rawTags
-        ? rawTags.split(/[,，、]/).map((t) => t.trim()).filter(Boolean)
-        : [];
-      const updatedAt = String(row[idxUpdatedAt] || new Date().toISOString().split('T')[0]).trim();
-      const updatedBy = Number(row[idxUpdatedBy]) || 1;
-      const timeVal =
-        idxTime >= 0
-          ? Number(row[idxTime]) || 0
-          : row.length > 12
+    const points = Number(row[idxScore]) || 10;
+    const catId = Number(row[idxCategory]) || 0;
+    const matchedCat = categories.find((c) => c.id === catId);
+    const subjectId = CATEGORY_ID_TO_SUBJECT[catId] || (matchedCat ? matchedCat.categories_name : (catId ? String(catId) : 'other'));
+    const rawTags = String(row[idxTags] || '');
+    const tags = rawTags
+      ? rawTags.split(/[,，、]/).map((t) => t.trim()).filter(Boolean)
+      : [];
+    const updatedAt = String(row[idxUpdatedAt] || new Date().toISOString().split('T')[0]).trim();
+    const updatedBy = Number(row[idxUpdatedBy]) || 1;
+    const timeVal =
+      idxTime >= 0
+        ? Number(row[idxTime]) || 0
+        : row.length > 12
           ? Number(row[12]) || 0
           : 0;
+    const imageUrlVal =
+      idxImageUrl >= 0
+        ? String(row[idxImageUrl] || '').trim()
+        : row.length > 13
+          ? String(row[13] || '').trim()
+          : '';
 
-      let type: 'single' | 'multiple' | 'true_false' = 'single';
-      if (answer.includes(',') || answer.includes('、') || answer.length > 2) {
-        type = 'multiple';
-      } else if (parsedOptions.length === 2 && parsedOptions.some((o) => o.includes('正確') || o.includes('True'))) {
-        type = 'true_false';
-      }
-
-      questions.push({
-        id: testId,
-        subjectId,
-        type,
-        content,
-        options: parsedOptions.length > 0 ? parsedOptions : undefined,
-        optionsMap: parsedOptionsMap,
-        correctAnswer: answer || undefined,
-        explanation: explanation || undefined,
-        difficulty,
-        difficultyScore,
-        points,
-        time: timeVal,
-        tags,
-        updatedAt,
-        categoryId: catId,
-        updatedBy,
-      });
+    let type: 'single' | 'multiple' | 'true_false' = 'single';
+    if (answer.includes(',') || answer.includes('、') || answer.length > 2) {
+      type = 'multiple';
+    } else if (parsedOptions.length === 2 && parsedOptions.some((o) => o.includes('正確') || o.includes('True'))) {
+      type = 'true_false';
     }
+
+    questions.push({
+      id: testId,
+      subjectId,
+      type,
+      content,
+      options: parsedOptions.length > 0 ? parsedOptions : undefined,
+      optionsMap: parsedOptionsMap,
+      correctAnswer: answer || undefined,
+      explanation: explanation || undefined,
+      difficulty,
+      difficultyScore,
+      points,
+      time: timeVal,
+      tags,
+      updatedAt,
+      categoryId: catId,
+      updatedBy,
+      imageUrl: imageUrlVal || undefined,
+      image_url: imageUrlVal || undefined,
+    });
   }
+  return questions;
+}
 
-  const publishedExams: ExamPaper[] = [];
-  const pubRows = tableValuesMap['quiz_bank_publish'] || [];
-  if (pubRows.length > 1) {
-    for (let i = 1; i < pubRows.length; i++) {
-      const row = pubRows[i];
-      if (!row || row.length === 0 || !row[2]) continue;
-      const col0 = String(row[0] || '').trim().toLowerCase();
-      const col1 = String(row[1] || '').trim().toLowerCase();
-      const col2 = String(row[2] || '').trim().toLowerCase();
-      if (col0 === 'id' || col1 === 'quiz_id' || col2 === 'quiz_name') continue;
+function parseExamsFromSheetRows(
+  examRows: SheetRowValues,
+  status: 'published' | 'draft',
+  categories: CategoryItem[] = []
+): ExamPaper[] {
+  const exams: ExamPaper[] = [];
+  if (!examRows || examRows.length <= 1) return exams;
 
-      const quizId = String(row[1] || row[0] || `EXAM-PUB-${i}`).trim();
-      const title = String(row[2] || '').trim();
-      const subjectName = String(row[3] || '數學').trim();
-      const diffMatch = String(row[4] ?? '').match(/(\d+(?:\.\d+)?)/);
-      const difficultyLv = diffMatch ? parseFloat(diffMatch[1]) : 3;
-      const questionCount = Number(row[5]) || 0;
-      const totalScore = Number(row[6]) || 100;
-      const durationMinutes = Number(row[7]) || 0;
-      const createdAt = String(row[8] || new Date().toISOString().split('T')[0]).trim();
-      const rawQuestionIds = String(row[9] || '').trim();
-      const questionIds = rawQuestionIds
-        ? rawQuestionIds.split(/[,，、\s]+/).map((s) => s.trim()).filter(Boolean)
-        : undefined;
-      const subjectId = SUBJECT_NAME_MAP[subjectName] || 'math';
+  for (let i = 1; i < examRows.length; i++) {
+    const row = examRows[i];
+    if (!row || row.length === 0 || !row[2]) continue;
+    const col0 = String(row[0] || '').trim().toLowerCase();
+    const col1 = String(row[1] || '').trim().toLowerCase();
+    const col2 = String(row[2] || '').trim().toLowerCase();
+    if (col0 === 'id' || col1 === 'quiz_id' || col2 === 'quiz_name') continue;
 
-      publishedExams.push({
-        id: quizId,
-        title,
-        description: '',
-        subject: subjectName,
-        subjectId,
-        difficultyLv,
-        questionCount,
-        totalScore,
-        durationMinutes,
-        createdAt,
-        status: 'published',
-        examineeCount: 0,
-        questionIds,
-      });
-    }
+    const quizId = String(row[1] || row[0] || `EXAM-${status.toUpperCase()}-${i}`).trim();
+    const title = String(row[2] || '').trim();
+    const subjectName = String(row[3] || '數學').trim();
+    const diffMatch = String(row[4] ?? '').match(/(\d+(?:\.\d+)?)/);
+    const difficultyLv = diffMatch ? parseFloat(diffMatch[1]) : 3;
+    const questionCount = Number(row[5]) || 0;
+    const totalScore = Number(row[6]) || 100;
+    const durationMinutes = Number(row[7]) || 0;
+    const createdAt = String(row[8] || new Date().toISOString().split('T')[0]).trim();
+    const rawQuestionIds = String(row[9] || '').trim();
+    const questionIds = rawQuestionIds
+      ? rawQuestionIds.split(/[,，、\s]+/).map((s) => s.trim()).filter(Boolean)
+      : undefined;
+    const matchedCatByName = categories.find((c) => c.categories_name === subjectName);
+    const subjectId = SUBJECT_NAME_MAP[subjectName] || (matchedCatByName ? String(matchedCatByName.id) : subjectName || 'other');
+
+    exams.push({
+      id: quizId,
+      title,
+      description: '',
+      subject: subjectName,
+      subjectId,
+      difficultyLv,
+      questionCount,
+      totalScore,
+      durationMinutes,
+      createdAt,
+      status,
+      examineeCount: 0,
+      questionIds,
+    });
   }
+  return exams;
+}
 
-  const draftExams: ExamPaper[] = [];
-  const unpubRows = tableValuesMap['quiz_bank_unpublish'] || [];
-  if (unpubRows.length > 1) {
-    for (let i = 1; i < unpubRows.length; i++) {
-      const row = unpubRows[i];
-      if (!row || row.length === 0 || !row[2]) continue;
-      const col0 = String(row[0] || '').trim().toLowerCase();
-      const col1 = String(row[1] || '').trim().toLowerCase();
-      const col2 = String(row[2] || '').trim().toLowerCase();
-      if (col0 === 'id' || col1 === 'quiz_id' || col2 === 'quiz_name') continue;
-
-      const quizId = String(row[1] || row[0] || `EXAM-DRAFT-${i}`).trim();
-      const title = String(row[2] || '').trim();
-      const subjectName = String(row[3] || '數學').trim();
-      const diffMatch = String(row[4] ?? '').match(/(\d+(?:\.\d+)?)/);
-      const difficultyLv = diffMatch ? parseFloat(diffMatch[1]) : 3;
-      const questionCount = Number(row[5]) || 0;
-      const totalScore = Number(row[6]) || 100;
-      const durationMinutes = Number(row[7]) || 0;
-      const createdAt = String(row[8] || new Date().toISOString().split('T')[0]).trim();
-      const rawQuestionIds = String(row[9] || '').trim();
-      const questionIds = rawQuestionIds
-        ? rawQuestionIds.split(/[,，、\s]+/).map((s) => s.trim()).filter(Boolean)
-        : undefined;
-      const subjectId = SUBJECT_NAME_MAP[subjectName] || 'math';
-
-      draftExams.push({
-        id: quizId,
-        title,
-        description: '',
-        subject: subjectName,
-        subjectId,
-        difficultyLv,
-        questionCount,
-        totalScore,
-        durationMinutes,
-        createdAt,
-        status: 'draft',
-        examineeCount: 0,
-        questionIds,
-      });
-    }
-  }
-
+function parseAuditLogsFromSheetRows(logRows: SheetRowValues): AuditLog[] {
   const auditLogs: AuditLog[] = [];
-  const logRows = tableValuesMap['log'] || [];
-  // Verify that the header of 'log' actually matches log schema (not gviz fallback to first sheet 'users')
+  if (!logRows || logRows.length <= 1) return auditLogs;
+
   const isGenuineLogSheet =
     logRows.length > 0 &&
     (String(logRows[0]?.[1] || '').toLowerCase() === 'log_id' ||
       String(logRows[0]?.[2] || '').toLowerCase() === 'action');
 
-  if (isGenuineLogSheet && logRows.length > 1) {
-    for (let i = 1; i < logRows.length; i++) {
-      const row = logRows[i];
-      if (!row || row.length === 0 || (!row[1] && !row[2])) continue;
-      const col0 = String(row[0] || '').trim().toLowerCase();
-      const col1 = String(row[1] || '').trim().toLowerCase();
-      const col2 = String(row[2] || '').trim().toLowerCase();
-      if (col0 === 'id' || col1 === 'log_id' || col2 === 'action') continue;
+  if (!isGenuineLogSheet) return auditLogs;
 
-      const logId = String(row[1] || row[0] || `#LOG-${i}`).trim();
-      const action = String(row[2] || '').trim();
-      const target = String(row[3] || '').trim();
-      const operator = String(row[4] || '').trim();
-      const timestamp = String(row[5] || '').trim();
-      const rawStatus = String(row[6] || 'success').trim().toLowerCase();
-      const status: 'success' | 'warning' | 'error' =
-        rawStatus === 'warning' ? 'warning' : rawStatus === 'error' ? 'error' : 'success';
+  for (let i = 1; i < logRows.length; i++) {
+    const row = logRows[i];
+    if (!row || row.length === 0 || (!row[1] && !row[2])) continue;
+    const col0 = String(row[0] || '').trim().toLowerCase();
+    const col1 = String(row[1] || '').trim().toLowerCase();
+    const col2 = String(row[2] || '').trim().toLowerCase();
+    if (col0 === 'id' || col1 === 'log_id' || col2 === 'action') continue;
 
-      auditLogs.push({
-        id: logId,
-        action,
-        target,
-        operator,
-        timestamp,
-        status,
-      });
-    }
-    // Sort newest first
-    auditLogs.reverse();
+    const logId = String(row[1] || row[0] || `#LOG-${i}`).trim();
+    const action = String(row[2] || '').trim();
+    const target = String(row[3] || '').trim();
+    const operator = String(row[4] || '').trim();
+    const timestamp = String(row[5] || '').trim();
+    const rawStatus = String(row[6] || 'success').trim().toLowerCase();
+    const status: 'success' | 'warning' | 'error' =
+      rawStatus === 'warning' ? 'warning' : rawStatus === 'error' ? 'error' : 'success';
+
+    auditLogs.push({
+      id: logId,
+      action,
+      target,
+      operator,
+      timestamp,
+      status,
+    });
   }
+  auditLogs.reverse();
+  return auditLogs;
+}
 
+function parseTableValuesToResult(
+  tableValuesMap: Record<string, SheetRowValues>,
+  spreadsheetTitle: string
+): ReadSpreadsheetResult {
+  const categories = parseCategoriesFromSheetRows(tableValuesMap['categories'] || []);
+  const questions = parseQuestionsFromSheetRows(tableValuesMap['test_bank'] || [], categories);
+  const publishedExams = parseExamsFromSheetRows(tableValuesMap['quiz_bank_publish'] || [], 'published', categories);
+  const draftExams = parseExamsFromSheetRows(tableValuesMap['quiz_bank_unpublish'] || [], 'draft', categories);
+  const auditLogs = parseAuditLogsFromSheetRows(tableValuesMap['log'] || []);
   const roles = parseRolesFromSheetRows(tableValuesMap['roles'] || []);
   const users = parseUsersFromSheetRows(tableValuesMap['users'] || [], roles);
 
@@ -1060,7 +1041,7 @@ function parseTableValuesToResult(
  * 解析 roles 資料表列資料
  * 欄位: id, code, name, description, created_at
  */
-export function parseRolesFromSheetRows(roleRows: any[][]): RoleItem[] {
+export function parseRolesFromSheetRows(roleRows: SheetRowValues): RoleItem[] {
   if (!roleRows || roleRows.length === 0) {
     return [...INITIAL_ROLES_DATA];
   }
@@ -1109,7 +1090,7 @@ export function parseRolesFromSheetRows(roleRows: any[][]): RoleItem[] {
  * 欄位: id, uuid, status, role, name, identifier, credential, google_sheet_URL, last_login_at, created_at, updated_at
  */
 export function parseUsersFromSheetRows(
-  userRows: any[][],
+  userRows: SheetRowValues,
   roles: RoleItem[] = INITIAL_ROLES_DATA
 ): UserProfile[] {
   if (!userRows || userRows.length === 0) return [];
@@ -1131,6 +1112,7 @@ export function parseUsersFromSheetRows(
   const idxLastLogin = findIdx(['last_login_at'], 8);
   const idxCreatedAt = findIdx(['created_at'], 9);
   const idxUpdatedAt = findIdx(['updated_at'], 10);
+  const idxSessionId = findIdx(['current_session_id', 'session_id', 'session_token'], 11);
 
   const users: UserProfile[] = [];
   for (let i = 0; i < userRows.length; i++) {
@@ -1156,12 +1138,12 @@ export function parseUsersFromSheetRows(
       rawStatusStr === '0'
         ? 0
         : rawStatusStr === '2'
-        ? 2
-        : rawStatusStr === '1'
-        ? 1
-        : Number.isFinite(Number(rawStatusStr)) && rawStatusStr !== ''
-        ? Number(rawStatusStr)
-        : 1;
+          ? 2
+          : rawStatusStr === '1'
+            ? 1
+            : Number.isFinite(Number(rawStatusStr)) && rawStatusStr !== ''
+              ? Number(rawStatusStr)
+              : 1;
 
     const rawRoleCode = String(row[idxRole] ?? 'USER').trim() || 'USER';
     const matchedRole =
@@ -1185,6 +1167,7 @@ export function parseUsersFromSheetRows(
       last_login_at: String(row[idxLastLogin] ?? '').trim() || undefined,
       created_at: String(row[idxCreatedAt] ?? '').trim() || undefined,
       updated_at: String(row[idxUpdatedAt] ?? '').trim() || undefined,
+      current_session_id: String(row[idxSessionId] ?? '').trim() || undefined,
     });
   }
 
@@ -1273,11 +1256,11 @@ export async function fetchUsersAndRolesFromSheet(
       );
       if (res.ok) {
         const data = await res.json();
-        const valueRanges: any[] = data.valueRanges || [];
-        const map: Record<string, any[][]> = {};
+        const valueRanges: { range?: string; values?: unknown[][] }[] = data.valueRanges || [];
+        const map: Record<string, (string | number | null | undefined)[][]> = {};
         valueRanges.forEach((vr) => {
           const name = (vr.range || '').split('!')[0].replace(/['"]/g, '');
-          map[name] = vr.values || [];
+          map[name] = (vr.values as (string | number | null | undefined)[][]) || [];
         });
         const roles = parseRolesFromSheetRows(map['roles'] || []);
         const users = parseUsersFromSheetRows(map['users'] || [], roles);
@@ -1320,11 +1303,11 @@ export async function fetchUsersAndRolesFromSheet(
         if (!match || !match[1]) return;
         const json = JSON.parse(match[1]);
         if (json.status !== 'ok' || !json.table) return;
-        const cols: string[] = (json.table.cols || []).map((c: any) =>
+        const cols: string[] = (json.table.cols || []).map((c: { label?: string; id?: string }) =>
           c?.label ? String(c.label).trim() : ''
         );
-        const rows: string[][] = (json.table.rows || []).map((r: any) =>
-          (r.c || []).map((cell: any) => {
+        const rows: string[][] = (json.table.rows || []).map((r: { c?: { v?: unknown; f?: string }[] }) =>
+          (r.c || []).map((cell: { v?: unknown; f?: string } | null) => {
             if (!cell) return '';
             if (cell.f !== undefined && cell.f !== null) return String(cell.f);
             if (cell.v !== undefined && cell.v !== null) return String(cell.v);
@@ -1361,7 +1344,7 @@ export async function fetchUsersAndRolesFromSheet(
           };
         }
       }
-    } catch {}
+    } catch { }
   }
 
   throw new Error('無法讀取 Google Sheet 中的 users 資料表，請確認試算表權限或網路連線');
@@ -1442,12 +1425,21 @@ export async function authenticateUserFromSheet(
       description: matchedUser.roleDescription || '',
     };
 
+  const newSessionId = `sess_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
   const authenticatedUser: UserProfile = {
     ...matchedUser,
     roleName: roleInfo.name,
     roleDescription: roleInfo.description,
     last_login_at: formatSheetTimestamp(),
+    current_session_id: newSessionId,
   };
+
+  // 嘗試非同步更新雲端 users 表的 session 記錄，不阻擋登入
+  if (spreadsheetId) {
+    updateUserInSpreadsheet(accessToken, spreadsheetId, authenticatedUser).catch((err) => {
+      console.warn('非同步更新 session_id 失敗 (不影響登入):', err);
+    });
+  }
 
   return {
     success: true,
@@ -1464,7 +1456,7 @@ export async function readPublicSpreadsheetViaGviz(
   spreadsheetId: string
 ): Promise<ReadSpreadsheetResult> {
   const targetTables = ['categories', 'test_bank', 'quiz_bank_publish', 'quiz_bank_unpublish', 'users', 'roles', 'log'];
-  const tableValuesMap: Record<string, any[][]> = {};
+  const tableValuesMap: Record<string, SheetRowValues> = {};
 
   await Promise.all(
     targetTables.map(async (sheetName) => {
@@ -1479,13 +1471,13 @@ export async function readPublicSpreadsheetViaGviz(
         if (json.status !== 'ok' || !json.table) return;
 
         const hasColLabels = (json.table.cols || []).some(
-          (c: any) => c?.label && String(c.label).trim() !== ''
+          (c: { label?: string }) => c?.label && String(c.label).trim() !== ''
         );
-        const cols: string[] = (json.table.cols || []).map((c: any) =>
+        const cols: string[] = (json.table.cols || []).map((c: { label?: string; id?: string }) =>
           c?.label ? String(c.label).trim() : ''
         );
-        const rows: any[][] = (json.table.rows || []).map((r: any) =>
-          (r.c || []).map((cell: any) => {
+        const rows: SheetRowValues = (json.table.rows || []).map((r: { c?: { v?: unknown; f?: string }[] }) =>
+          (r.c || []).map((cell: { v?: unknown; f?: string } | null) => {
             if (!cell) return '';
             if (cell.f !== undefined && cell.f !== null) return cell.f;
             if (cell.v !== undefined && cell.v !== null) return cell.v;
@@ -1530,7 +1522,7 @@ export async function readAllTablesFromSpreadsheet(
   }
   const meta = await metaRes.json();
   const spreadsheetTitle = meta.properties?.title || 'Google 試算表';
-  const existingSheetTitles = new Set((meta.sheets || []).map((s: any) => s.properties?.title));
+  const existingSheetTitles = new Set((meta.sheets || []).map((s: { properties?: { title?: string } }) => s.properties?.title));
 
   // If 'log' sheet doesn't exist yet and we have a valid accessToken, auto-create it and write header
   if (!existingSheetTitles.has('log')) {
@@ -1565,12 +1557,12 @@ export async function readAllTablesFromSpreadsheet(
   }
 
   const batchGetData = await batchGetRes.json();
-  const valueRanges: any[] = batchGetData.valueRanges || [];
+  const valueRanges: { range?: string; values?: unknown[][] }[] = batchGetData.valueRanges || [];
 
-  const tableValuesMap: Record<string, any[][]> = {};
+  const tableValuesMap: Record<string, SheetRowValues> = {};
   valueRanges.forEach((vr) => {
     const rangeName = (vr.range || '').split('!')[0].replace(/['"]/g, '');
-    tableValuesMap[rangeName] = vr.values || [];
+    tableValuesMap[rangeName] = (vr.values as SheetRowValues) || [];
   });
 
   return parseTableValuesToResult(tableValuesMap, spreadsheetTitle);
@@ -1594,7 +1586,7 @@ export async function fetchSpreadsheetStats(
 
   const data = await res.json();
   const title = data.properties?.title || 'Google 試算表';
-  const sheets = (data.sheets || []).map((s: any) => ({
+  const sheets = (data.sheets || []).map((s: { properties?: { sheetId?: number; title?: string; gridProperties?: { rowCount?: number; columnCount?: number } } }) => ({
     name: s.properties?.title || '',
     rowCount: s.properties?.gridProperties?.rowCount || 0,
     columnCount: s.properties?.gridProperties?.columnCount || 0,
@@ -1636,9 +1628,9 @@ export async function appendUserToSpreadsheet(
         rowValues,
       });
       return { success: true, message: `成功透過 GAS 將帳號「${user.identifier}」寫入 users 資料表！` };
-    } catch (gasErr: any) {
+    } catch (gasErr) {
       if (!accessToken) {
-        throw new Error(`GAS 寫入失敗: ${gasErr.message || gasErr}，無法寫入 users 資料表`);
+        throw new Error(`GAS 寫入失敗: ${(gasErr as Error).message || gasErr}，無法寫入 users 資料表`);
       }
       console.warn('GAS appendUser error, fallback to REST API:', gasErr);
     }
@@ -1669,11 +1661,112 @@ export async function appendUserToSpreadsheet(
   return { success: true, message: `成功將帳號「${user.identifier}」寫入 Google 試算表 users 資料表！` };
 }
 
+export async function updateUserInSpreadsheet(
+  accessToken: string | null,
+  spreadsheetId: string,
+  user: UserProfile
+): Promise<{ success: boolean; message: string }> {
+  const nowStr = formatSheetTimestamp();
+  const rowValues = [
+    user.id ?? 1,
+    user.uuid,
+    user.status ?? 1,
+    user.role,
+    user.name || user.nickname,
+    user.identifier || '',
+    user.credential || '',
+    user.google_sheet_URL || '',
+    user.last_login_at || '',
+    user.created_at || nowStr,
+    nowStr,
+    user.current_session_id || '',
+  ];
+
+  const scriptUrl = getEnvConfiguredScriptUrl();
+  const canUseGas = Boolean(scriptUrl) || typeof window !== 'undefined';
+  if (canUseGas) {
+    try {
+      await postToGasScript({
+        action: 'upsertRow',
+        sheetName: 'users',
+        headers: DATABASE_TABLE_SCHEMAS.users.columns.map((c) => c.label),
+        keyColumnIndex: 1, // uuid
+        keyValue: user.uuid,
+        rowValues,
+      });
+      return { success: true, message: `成功透過 GAS 更新帳號「${user.identifier}」至 users 資料表！` };
+    } catch (gasErr) {
+      if (!accessToken) {
+        throw new Error(`GAS 寫入失敗: ${gasErr.message || gasErr}，無法更新 users 資料表`);
+      }
+      console.warn('GAS updateUser error, fallback to REST API:', gasErr);
+    }
+  }
+
+  if (!accessToken) {
+    throw new Error('未授權 Google 帳號且未配置 GAS 寫入腳本，無法更新 users 資料表');
+  }
+
+  // 透過 REST API 讀取 users 表格尋找對應的 row index
+  let targetRowIndex = -1;
+  let totalRows = 1;
+  try {
+    const fetchRes = await fetch(
+      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/users!A1:K`,
+      {
+        headers: { Authorization: `Bearer ${accessToken}` },
+      }
+    );
+    if (fetchRes.ok) {
+      const data = await fetchRes.json();
+      const rows: unknown[][] = data.values || [];
+      totalRows = rows.length;
+      for (let i = 1; i < rows.length; i++) {
+        const r = rows[i];
+        if (
+          (user.uuid && String(r[1] || '').trim() === user.uuid) ||
+          (user.identifier && String(r[5] || '').trim() === user.identifier)
+        ) {
+          targetRowIndex = i + 1; // 1-based index in Google Sheets
+          break;
+        }
+      }
+    }
+  } catch (lookupErr) {
+    console.warn('REST API user lookup failed:', lookupErr);
+  }
+
+  if (targetRowIndex > 1) {
+    const range = `users!A${targetRowIndex}:K${targetRowIndex}`;
+    const res = await fetch(
+      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(range)}?valueInputOption=USER_ENTERED`,
+      {
+        method: 'PUT',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ range, values: [rowValues] }),
+      }
+    );
+
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.error?.message || `更新 users 第 ${targetRowIndex} 列失敗 (${res.status})`);
+    }
+
+    return { success: true, message: `成功將帳號「${user.identifier}」更新至 Google 試算表 users 資料表！` };
+  } else {
+    // 找不到對應列，改以 appendUserToSpreadsheet 新增
+    return appendUserToSpreadsheet(accessToken, spreadsheetId, user, totalRows);
+  }
+}
+
 export async function appendQuestionToSpreadsheet(
   accessToken: string | null,
   spreadsheetId: string,
   question: Question,
-  rowIndex: number,
+  rowIndex: number = 1,
   userId: number = 1
 ): Promise<{ success: boolean; message: string }> {
   const categoryId = question.categoryId || 0;
@@ -1696,6 +1789,7 @@ export async function appendQuestionToSpreadsheet(
     question.updatedAt || nowTimestamp,
     userId,
     question.time ?? 0,
+    question.imageUrl || question.image_url || '',
   ];
 
   const scriptUrl = getEnvConfiguredScriptUrl();
@@ -1721,24 +1815,13 @@ export async function appendQuestionToSpreadsheet(
 
   await ensureSpreadsheetTablesExist(accessToken, spreadsheetId);
 
-  const res = await fetch(
-    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/test_bank!A:M:append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS`,
-    {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        values: [rowValues],
-      }),
-    }
+  await appendSpreadsheetRowValues(
+    accessToken,
+    spreadsheetId,
+    'test_bank!A:N',
+    rowValues,
+    '寫入題目至 Google 試算表'
   );
-
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.error?.message || `寫入題目至 Google 試算表失敗 (${res.status})`);
-  }
 
   return {
     success: true,
@@ -1746,11 +1829,148 @@ export async function appendQuestionToSpreadsheet(
   };
 }
 
+export async function batchAppendQuestionsToSpreadsheet(
+  accessToken: string | null,
+  spreadsheetId: string,
+  importedQuestions: Question[],
+  existingQuestions: Question[] = [],
+  userId: number = 1,
+  onProgress?: (completed: number, total: number, message: string) => void
+): Promise<{ success: boolean; message: string; count: number }> {
+  if (!importedQuestions || importedQuestions.length === 0) {
+    return { success: true, message: '沒有題目需要寫入', count: 0 };
+  }
+
+  const total = importedQuestions.length;
+  onProgress?.(0, total, `準備寫入 ${total} 筆題目至 Google 試算表...`);
+
+  const scriptUrl = getEnvConfiguredScriptUrl();
+  const canUseGas = Boolean(scriptUrl) || typeof window !== 'undefined';
+  const nowTimestamp = formatSheetTimestamp();
+  const testBankHeaders = DATABASE_TABLE_SCHEMAS.test_bank.columns.map((c) => c.label);
+
+  // 1. 若可使用 GAS，優先嘗試整批原子寫入（1~2 秒完成）
+  if (canUseGas) {
+    try {
+      const rows = importedQuestions.map((q, idx) => {
+        const categoryId = q.categoryId || 0;
+        const optionsStr = formatOptionsToJsonObject(q.options || q.optionsMap);
+        const diffScore = q.difficultyScore ?? (q.difficulty === 'hard' ? 4 : q.difficulty === 'medium' ? 3 : 2);
+        const tagsStr = q.tags ? q.tags.join(', ') : '';
+        return [
+          existingQuestions.length + idx + 1,
+          q.id,
+          q.content,
+          optionsStr,
+          q.correctAnswer || '',
+          q.explanation || '',
+          diffScore,
+          q.points,
+          categoryId,
+          tagsStr,
+          q.updatedAt || nowTimestamp,
+          userId,
+          q.time ?? 0,
+          q.imageUrl || q.image_url || '',
+        ];
+      });
+
+      onProgress?.(0, total, `正在透過批次 API 同步 ${total} 筆題目至試算表...`);
+
+      let batchSuccess = false;
+      // 嘗試 action: 'batchUpsertRows'
+      try {
+        const gasRes = await postToGasScript({
+          action: 'batchUpsertRows',
+          sheetName: 'test_bank',
+          headers: testBankHeaders,
+          keyColumnIndex: 1,
+          rows,
+        });
+        if (gasRes && (gasRes as { success?: boolean }).success !== false) {
+          batchSuccess = true;
+        }
+      } catch {
+        // GAS 若不支援 batchUpsertRows，使用已驗證相容的 replaceSheets 整批替換
+      }
+
+      if (!batchSuccess) {
+        // 使用現有已支援的 replaceSheets 進行整批原子替換寫入
+        const combinedMap = new Map<string, Question>();
+        existingQuestions.forEach((q) => { if (q && q.id) combinedMap.set(q.id, q); });
+        importedQuestions.forEach((q) => { if (q && q.id) combinedMap.set(q.id, q); });
+        const allQuestions = Array.from(combinedMap.values());
+
+        const fullTestBankRows = [
+          testBankHeaders,
+          ...allQuestions.map((q, idx) => {
+            const categoryId = q.categoryId || 0;
+            const optionsStr = formatOptionsToJsonObject(q.options || q.optionsMap);
+            const diffScore = q.difficultyScore ?? (q.difficulty === 'hard' ? 4 : q.difficulty === 'medium' ? 3 : 2);
+            const tagsStr = q.tags ? q.tags.join(', ') : '';
+            return [
+              idx + 1,
+              q.id,
+              q.content,
+              optionsStr,
+              q.correctAnswer || '',
+              q.explanation || '',
+              diffScore,
+              q.points,
+              categoryId,
+              tagsStr,
+              q.updatedAt || nowTimestamp,
+              q.updatedBy || userId,
+              q.time ?? 0,
+              q.imageUrl || q.image_url || '',
+            ];
+          }),
+        ];
+
+        onProgress?.(Math.floor(total / 2), total, `正在整批原子寫入 ${allQuestions.length} 筆題庫資料...`);
+        await postToGasScript({
+          action: 'replaceSheets',
+          sheets: [{ sheetName: 'test_bank', rows: fullTestBankRows }],
+        });
+        batchSuccess = true;
+      }
+
+      if (batchSuccess) {
+        onProgress?.(total, total, `✅ 已成功整批寫入 ${total} 筆題目！`);
+        return {
+          success: true,
+          message: `已成功將 ${total} 筆題目整批同步寫入 Google 試算表 test_bank 表！`,
+          count: total,
+        };
+      }
+    } catch (batchErr) {
+      console.warn('Batch write failed, falling back to sequential upsert:', batchErr);
+    }
+  }
+
+  // 2. 降級容錯方案：逐題寫入並即時回報進度
+  let successCount = 0;
+  let nextRowIdx = existingQuestions.length + 1;
+  for (let i = 0; i < importedQuestions.length; i++) {
+    const q = importedQuestions[i];
+    onProgress?.(i + 1, total, `正在同步第 ${i + 1} / ${total} 題 (${q.id})...`);
+    await appendQuestionToSpreadsheet(accessToken, spreadsheetId, q, nextRowIdx++, userId);
+    successCount++;
+  }
+
+  onProgress?.(total, total, `✅ 已完成全部 ${total} 筆題目同步！`);
+  return {
+    success: true,
+    message: `已同步寫入 ${successCount} 筆題目至 Google 試算表 test_bank 表！`,
+    count: successCount,
+  };
+}
+
 export async function appendExamToSpreadsheet(
   accessToken: string | null,
   spreadsheetId: string,
   exam: ExamPaper,
-  rowIndex: number
+  rowIndex: number = 1
 ): Promise<{ success: boolean; message: string }> {
   const targetSheet = exam.status === 'published' ? 'quiz_bank_publish' : 'quiz_bank_unpublish';
   const nowTimestamp = formatSheetTimestamp();
@@ -1789,24 +2009,13 @@ export async function appendExamToSpreadsheet(
 
   await ensureSpreadsheetTablesExist(accessToken, spreadsheetId);
 
-  const res = await fetch(
-    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${targetSheet}!A:J:append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS`,
-    {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        values: [rowValues],
-      }),
-    }
+  await appendSpreadsheetRowValues(
+    accessToken,
+    spreadsheetId,
+    `${targetSheet}!A:J`,
+    rowValues,
+    '寫入考卷至 Google 試算表'
   );
-
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.error?.message || `寫入考卷至 Google 試算表失敗 (${res.status})`);
-  }
 
   return {
     success: true,
@@ -1821,7 +2030,7 @@ export async function syncExamsOnlyToSpreadsheet(
 ): Promise<void> {
   const publishedExams = exams.filter((e) => e.status === 'published');
   const pubHeaders = [...DATABASE_TABLE_SCHEMAS.quiz_bank_publish.columns.map((c) => c.label), 'test_id'];
-  const pubRows: any[][] = [
+  const pubRows: (string | number)[][] = [
     pubHeaders,
     ...publishedExams.map((e, idx) => [
       idx + 1,
@@ -1839,7 +2048,7 @@ export async function syncExamsOnlyToSpreadsheet(
 
   const draftExams = exams.filter((e) => e.status === 'draft');
   const unpubHeaders = [...DATABASE_TABLE_SCHEMAS.quiz_bank_unpublish.columns.map((c) => c.label), 'test_id'];
-  const unpubRows: any[][] = [
+  const unpubRows: (string | number)[][] = [
     unpubHeaders,
     ...draftExams.map((e, idx) => [
       idx + 1,
@@ -1901,6 +2110,98 @@ export async function syncExamsOnlyToSpreadsheet(
       ],
     }),
   });
+}
+
+/**
+ * 將學科與分類層級 (categories) 同步儲存至 Google 試算表及本地快照
+ */
+export async function saveCategoriesToSpreadsheet(
+  accessToken: string | null,
+  spreadsheetId: string,
+  categories: CategoryItem[]
+): Promise<{ success: boolean; message: string }> {
+  const categoryHeaders = ['id', 'categories_name', 'parent_id', 'level', 'sort_order'];
+  const categoryRows: (string | number)[][] = [
+    categoryHeaders,
+    ...categories.map((c, idx) => [
+      c.id,
+      c.categories_name,
+      c.parent_id ?? 0,
+      c.level ?? 1,
+      c.sort_order ?? idx + 1,
+    ]),
+  ];
+
+  // 1. 同步更新本機快照 (localStorage)
+  if (typeof window !== 'undefined') {
+    try {
+      localStorage.setItem('quiz_custom_categories', JSON.stringify(categories));
+      const offlineRaw = localStorage.getItem('offline_public_db_cache');
+      if (offlineRaw) {
+        const parsed = JSON.parse(offlineRaw);
+        parsed.categories = categories;
+        localStorage.setItem('offline_public_db_cache', JSON.stringify(parsed));
+      }
+    } catch (e) {
+      console.warn('Failed to update local categories cache:', e);
+    }
+  }
+
+  // 2. 優先透過 GAS 替換 categories 工作表
+  const scriptUrl = getEnvConfiguredScriptUrl();
+  const canUseGas = Boolean(scriptUrl) || typeof window !== 'undefined';
+  if (canUseGas) {
+    try {
+      await postToGasScript({
+        action: 'replaceSheets',
+        sheets: [{ sheetName: 'categories', rows: categoryRows }],
+      });
+      return { success: true, message: `成功同步 ${categories.length} 個學科分類至 Google 試算表！` };
+    } catch (e) {
+      if (!accessToken) {
+        return { success: true, message: `分類已暫存於本機快照（雲端同步失敗: ${(e as Error).message}）` };
+      }
+    }
+  }
+
+  // 3. 透過 Google Sheets API 寫入
+  if (!accessToken || !spreadsheetId) {
+    return { success: true, message: `已儲存 ${categories.length} 個學科分類至本機快照！` };
+  }
+
+  try {
+    await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchClear`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        ranges: ['categories!A1:Z'],
+      }),
+    });
+  } catch (e) {
+    console.warn('Batch clear categories ignored:', e);
+  }
+
+  const res = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchUpdate`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      valueInputOption: 'USER_ENTERED',
+      data: [{ range: 'categories!A1:E', values: categoryRows }],
+    }),
+  });
+
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.error?.message || `儲存分類失敗 (${res.status})`);
+  }
+
+  return { success: true, message: `成功更新 ${categories.length} 個學科分類至 Google 試算表！` };
 }
 
 export async function deleteRowsFromSpreadsheetViaGas(
@@ -1983,5 +2284,50 @@ export async function appendLogToSpreadsheet(
     message: `日誌 [${logEntry.id}] 已寫入 Google 試算表 log 分頁！`,
   };
 }
+
+/**
+ * 輕量檢核使用者之 Session 是否仍為最新登入（防止同帳號多開/互踢機制）
+ * 僅在牽涉個人 Google Sheet 讀寫前檢驗，避免不必要的額度耗損
+ */
+export async function verifyUserSessionActive(
+  identifierOrUuid: string,
+  localSessionId?: string,
+  spreadsheetId?: string
+): Promise<{ isValid: boolean; reason?: string }> {
+  if (!identifierOrUuid || !localSessionId) {
+    return { isValid: true };
+  }
+
+  const sid = spreadsheetId || extractSpreadsheetId(getEnvConfiguredSpreadsheetUrl());
+  if (!sid) {
+    return { isValid: true };
+  }
+
+  try {
+    const { users } = await fetchUsersAndRolesFromSheet(sid, null);
+    const remoteUser = users.find(
+      (u) =>
+        (u.identifier && u.identifier.toLowerCase() === identifierOrUuid.toLowerCase()) ||
+        (u.uuid && u.uuid.toLowerCase() === identifierOrUuid.toLowerCase())
+    );
+
+    if (!remoteUser) {
+      return { isValid: true };
+    }
+
+    if (remoteUser.current_session_id && remoteUser.current_session_id !== localSessionId) {
+      return {
+        isValid: false,
+        reason: '您的帳號已於其他裝置登入，個人 Google Sheet 同步權限已被取代。',
+      };
+    }
+
+    return { isValid: true };
+  } catch {
+    // 網路暫態或離線時避免誤擋，放行本地操作
+    return { isValid: true };
+  }
+}
+
 
 

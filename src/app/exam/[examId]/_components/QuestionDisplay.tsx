@@ -1,6 +1,7 @@
 "use client";
 
 import type { Answer, ExamQuestion } from "@/types/exam";
+import { QuestionPrompt } from "@/components/exam/QuestionPrompt";
 
 const TYPE_LABELS: Record<ExamQuestion["type"], string> = {
   single: "單選題",
@@ -23,7 +24,11 @@ export function QuestionDisplay({ question, number, answer, flagged, onAnswer, o
 
   function select(optionId: string) {
     if (!multiple) {
-      onAnswer(optionId);
+      if (selected.includes(optionId)) {
+        onAnswer("");
+      } else {
+        onAnswer(optionId);
+      }
       return;
     }
     const next = selected.includes(optionId)
@@ -44,19 +49,32 @@ export function QuestionDisplay({ question, number, answer, flagged, onAnswer, o
         </span>
         <span className="exam-chip">{TYPE_LABELS[question.type]}</span>
         <span className="exam-chip">{question.points} 分</span>
-        <button
-          type="button"
-          onClick={onToggleFlag}
-          aria-pressed={flagged}
-          className={`exam-chip ml-auto ${flagged ? "exam-chip-flag" : ""}`}
-        >
-          {flagged ? "★ 已標註" : "☆ 標註"}
-        </button>
+        <div className="ml-auto flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => onAnswer(multiple ? [] : "")}
+            disabled={selected.length === 0}
+            className="exam-chip hover:bg-[#eef2f6] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+          >
+            清除選項
+          </button>
+          <button
+            type="button"
+            onClick={onToggleFlag}
+            aria-pressed={flagged}
+            className={`exam-chip ${flagged ? "exam-chip-flag" : ""}`}
+          >
+            {flagged ? "★ 已標註" : "☆ 標註"}
+          </button>
+        </div>
       </div>
 
-      <p id={`question-${question.id}-prompt`} className="mb-3 text-[15px] leading-7">
-        {question.prompt}
-      </p>
+      <QuestionPrompt
+        id={`question-${question.id}-prompt`}
+        prompt={question.prompt}
+        imageUrl={question.imageUrl}
+        className="mb-3 text-[15px] leading-7"
+      />
 
       <div
         role="group"
@@ -65,6 +83,7 @@ export function QuestionDisplay({ question, number, answer, flagged, onAnswer, o
       >
         {question.options.map((option) => {
           const isSelected = selected.includes(option.id);
+          const cleanText = option.text.replace(/^[A-Za-z0-9][\.\、\:\)\s]+\s*|^\([A-Za-z0-9]\)\s*/, '').trim();
           return (
             <button
               key={option.id}
@@ -78,8 +97,8 @@ export function QuestionDisplay({ question, number, answer, flagged, onAnswer, o
               <span aria-hidden="true" className="exam-mark">
                 {isSelected ? "✓" : ""}
               </span>
-              <span className="font-bold text-[#5b6673]">{option.id}</span>
-              <span>{option.text}</span>
+              <span className="font-bold text-[#5b6673]">{option.id}.</span>
+              <span>{cleanText || option.text}</span>
             </button>
           );
         })}
@@ -87,5 +106,3 @@ export function QuestionDisplay({ question, number, answer, flagged, onAnswer, o
     </section>
   );
 }
-
-export { QuestionDisplay as QuestionCard };

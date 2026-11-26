@@ -5,7 +5,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Header } from '@/components/layout/Header';
 import { Sidebar, AppPageId } from '@/components/layout/Sidebar';
 import { QuestionBankView } from '@/app/(dashboard)/questions/page';
@@ -22,25 +22,27 @@ import { TwoPhaseDeleteModal, DeleteItem } from '@/components/common/TwoPhaseDel
 import { ExamGenerationModal } from '@/app/(dashboard)/exams/_components/ExamFormModal';
 import { QuestionDetailModal } from '@/app/(dashboard)/questions/_components/QuestionDetailModal';
 import { CreateQuestionModal } from '@/app/(dashboard)/questions/_components/QuestionModal';
+import { CategoryManagementView } from '@/app/(dashboard)/categories/_components/CategoryManagementView';
 import { UploadExamModal } from '@/app/(dashboard)/questions/_components/UploadExamModal';
 import { ExamPaperPreviewModal } from '@/app/(dashboard)/exams/_components/ExamPaperPreviewModal';
 import { GlobalSearchModal } from '@/components/layout/GlobalSearchModal';
-import { Question, ExamPaper, Exam, SubjectId, SubjectFilter, AuditLog, NotificationItem, CategoryItem, UserProfile, RoleItem } from '@/types';
+import { Question, ExamPaper, Exam, SubjectFilter, AuditLog, NotificationItem, CategoryItem, UserProfile, RoleItem } from '@/types';
 import { ExamClient } from '@/app/exam/[examId]/_components/ExamClient';
 import {
   getEnvConfiguredSpreadsheetUrl,
   getEnvConfiguredScriptUrl,
   extractSpreadsheetId,
-  fetchSpreadsheetStats,
-  syncAllToSpreadsheet,
   readAllTablesFromSpreadsheet,
   appendQuestionToSpreadsheet,
+  batchAppendQuestionsToSpreadsheet,
   appendExamToSpreadsheet,
   appendLogToSpreadsheet,
   syncExamsOnlyToSpreadsheet,
   deleteRowsFromSpreadsheetViaGas,
   formatSheetTimestamp,
   appendUserToSpreadsheet,
+  updateUserInSpreadsheet,
+  saveCategoriesToSpreadsheet,
   getAssignedExam,
 } from '@/services/publicSheet';
 import { getAccessToken, googleSignIn, initAuth } from '@/services/googleAuth';
@@ -50,12 +52,13 @@ import {
   readUserPrivateSheet,
   syncPersonalDataToUserSheet,
   ensurePersonalSpreadsheetTablesExist,
+  appendQuestionToUserSheet,
 } from '@/services/userSheet';
 
 export default function App() {
   const [isMounted, setIsMounted] = useState(false);
   useEffect(() => {
-    setIsMounted(true);
+    queueMicrotask(() => setIsMounted(true));
   }, []);
 
   const [currentUser, setCurrentUser] = useState<UserProfile | null>(() => {
@@ -92,6 +95,16 @@ export default function App() {
   const [usersList, setUsersList] = useState<UserProfile[]>([]);
   const [rolesList, setRolesList] = useState<RoleItem[]>([]);
 
+  // Audit logs & Toast state (hoisted to avoid referencing before declaration)
+  const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
+  const [toastMessage, setToastMessage] = useState<string | null>(null);
+
+  const showToast = (msg: string, _type?: string) => {
+    void _type;
+    setToastMessage(msg);
+    setTimeout(() => setToastMessage(null), 3000);
+  };
+
   // 離線打包與雙向衝突狀態
   const [isDownloadingOfflinePack, setIsDownloadingOfflinePack] = useState(false);
   const [conflictModalOpen, setConflictModalOpen] = useState(false);
@@ -120,9 +133,9 @@ export default function App() {
       null
     );
   });
-  const [isReconnectingSheets, setIsReconnectingSheets] = useState(false);
-  const [isSyncingSheets, setIsSyncingSheets] = useState(false);
   const [isLoadingSheetData, setIsLoadingSheetData] = useState(false);
+  const [isSyncingQuestions, setIsSyncingQuestions] = useState(false);
+  const isSyncingQuestionsRef = useRef(false);
   const [hasSyncedSheet, setHasSyncedSheet] = useState(false);
   const [isOnline, setIsOnline] = useState<boolean>(() =>
     typeof navigator !== 'undefined' ? navigator.onLine : true
@@ -184,7 +197,7 @@ export default function App() {
         try {
           personalQuestions = JSON.parse(localStorage.getItem('quiz_custom_questions') || '[]');
           personalExams = JSON.parse(localStorage.getItem('quiz_custom_exams') || '[]');
-        } catch {}
+        } catch { }
       }
 
       await downloadFullOfflinePack({
@@ -203,9 +216,9 @@ export default function App() {
       });
 
       showToast('🎉 離線版本下載完成！已打包「公用題庫 (唯讀)」與「個人題庫 (可編)」兩份 Excel。', 'success');
-    } catch (err: any) {
+    } catch (err) {
       console.error('Download offline pack error:', err);
-      showToast(`下載離線版本失敗: ${err.message || '未知錯誤'}`, 'error');
+      showToast(`下載離線版本失敗: ${(err as Error).message || '未知錯誤'}`, 'error');
     } finally {
       setIsDownloadingOfflinePack(false);
     }
@@ -217,6 +230,12 @@ export default function App() {
    * 2. 公用題庫比對
    */
   const handleBidirectionalSync = async (silent: boolean = false) => {
+    // 寫入題庫同步期間，不允許靜默讀取覆蓋前端進行中的狀態
+    if (isSyncingQuestionsRef.current) {
+      console.log('題目正在寫入同步中，略過線上覆蓋讀取');
+      return;
+    }
+
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
       setIsOnline(false);
       setHasSyncedSheet(false);
@@ -236,7 +255,7 @@ export default function App() {
           try {
             const signRes = await googleSignIn();
             token = signRes?.accessToken || null;
-          } catch {}
+          } catch { }
         }
 
         try {
@@ -264,18 +283,18 @@ export default function App() {
             try {
               localQuestions = JSON.parse(localStorage.getItem('quiz_custom_questions') || '[]');
               localExams = JSON.parse(localStorage.getItem('quiz_custom_exams') || '[]');
-            } catch {}
+            } catch { }
           }
 
           const isQuestionsMatch =
             localQuestions.length === remoteQuestions.length &&
             JSON.stringify(localQuestions.map((q) => q.id).sort()) ===
-              JSON.stringify(remoteQuestions.map((q) => q.id).sort());
+            JSON.stringify(remoteQuestions.map((q) => q.id).sort());
 
           const isExamsMatch =
             localExams.length === remoteExams.length &&
             JSON.stringify(localExams.map((e) => e.id).sort()) ===
-              JSON.stringify(remoteExams.map((e) => e.id).sort());
+            JSON.stringify(remoteExams.map((e) => e.id).sort());
 
           if (!isQuestionsMatch || !isExamsMatch) {
             if (!silent && (localQuestions.length > 0 || localExams.length > 0)) {
@@ -351,7 +370,21 @@ export default function App() {
 
       // 若一致或初次靜默加載，直接更新最新線上資料
       setCategories(remotePublic.categories);
-      if (remotePublic.questions?.length > 0) setQuestions(remotePublic.questions);
+      if (remotePublic.questions?.length > 0) {
+        setQuestions((prevQuestions) => {
+          // 增量智能合併保護：以題目 ID 為識別，保留本地記憶體中可能尚未同步至線上的題目
+          const map = new Map<string, Question>();
+          remotePublic.questions.forEach((q) => {
+            if (q && q.id) map.set(q.id, q);
+          });
+          prevQuestions.forEach((q) => {
+            if (q && q.id && !map.has(q.id)) {
+              map.set(q.id, q);
+            }
+          });
+          return Array.from(map.values());
+        });
+      }
       if (remotePublic.allExams?.length > 0) setExamPapers(remotePublic.allExams);
       setAuditLogs(remotePublic.auditLogs);
       if (remotePublic.users?.length > 0) setUsersList(remotePublic.users);
@@ -361,10 +394,10 @@ export default function App() {
       if (!silent) {
         showToast('✅ 公用與個人資料庫比對完成，資料已同步至最新狀態！', 'success');
       }
-    } catch (err: any) {
+    } catch (err) {
       console.error('Bidirectional sync error:', err);
       if (!silent) {
-        showToast(`連線比對失敗: ${err.message || '請確認試算表網址或權限'}`, 'error');
+        showToast(`連線比對失敗: ${(err as Error).message || '請確認試算表網址或權限'}`, 'error');
       }
     } finally {
       setIsLoadingSheetData(false);
@@ -384,7 +417,7 @@ export default function App() {
           try {
             localQuestions = JSON.parse(localStorage.getItem('quiz_custom_questions') || '[]');
             localExams = JSON.parse(localStorage.getItem('quiz_custom_exams') || '[]');
-          } catch {}
+          } catch { }
           await syncPersonalDataToUserSheet(token, currentUser.google_sheet_URL, localQuestions, localExams);
           showToast('✅ 已成功將本地個人題庫同步更新至線上個人 Google Sheet！', 'success');
         } else {
@@ -402,8 +435,8 @@ export default function App() {
       }
       setConflictModalOpen(false);
       setCurrentConflict(null);
-    } catch (err: any) {
-      alert(`衝突處理失敗：${err.message || '未知錯誤'}`);
+    } catch (err) {
+      alert(`衝突處理失敗：${(err as Error).message || '未知錯誤'}`);
     } finally {
       setIsResolvingConflict(false);
     }
@@ -427,7 +460,7 @@ export default function App() {
               downloadedAt: new Date().toISOString(),
             })
           );
-        } catch {}
+        } catch { }
         showToast('✅ 本地公用題庫已更新至線上最新版本！', 'success');
       } else {
         showToast('已保留本機現有公用題庫版本。', 'info');
@@ -442,6 +475,19 @@ export default function App() {
   const handleFetchSpreadsheetData = async (silent: boolean = false) => {
     await handleBidirectionalSync(silent);
   };
+
+  // 當正在向 Google 試算表同步寫入題目時，攔截意外重整或關閉視窗
+  useEffect(() => {
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (isSyncingQuestions) {
+        e.preventDefault();
+        e.returnValue = '題目正在同步至雲端試算表，若離開可能導致資料未完整儲存。';
+        return e.returnValue;
+      }
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, [isSyncingQuestions]);
 
   useEffect(() => {
     const handleOnline = () => {
@@ -478,6 +524,7 @@ export default function App() {
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [questions.length, examPapers.length]);
 
   useEffect(() => {
@@ -489,140 +536,16 @@ export default function App() {
     return () => {
       if (unsubscribe) unsubscribe();
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // Automatically read spreadsheet upon entering any page (question-bank, exam-papers, etc.)
   useEffect(() => {
-    handleFetchSpreadsheetData(true);
+    queueMicrotask(() => {
+      handleFetchSpreadsheetData(true);
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activePage]);
-
-  const handleReconnectSheets = async () => {
-    setIsReconnectingSheets(true);
-    try {
-      const targetUrl = connectedSpreadsheetUrl || envSheetUrl;
-      const targetId = connectedSpreadsheetId || envSheetId;
-
-      if (!targetId || !targetUrl) {
-        setHasSyncedSheet(false);
-        showToast('未設定 Google 試算表網址，請在 .env 中填寫 NEXT_PUBLIC_GOOGLE_SHEET_URL', 'warning');
-        setIsReconnectingSheets(false);
-        return;
-      }
-
-      let token = await getAccessToken();
-      if (!token) {
-        const signRes = await googleSignIn();
-        token = signRes?.accessToken || null;
-      }
-
-      if (!token) {
-        setHasSyncedSheet(false);
-        showToast('Google 帳號授權未完成或登入已取消', 'warning');
-        setIsReconnectingSheets(false);
-        return;
-      }
-
-      const stats = await fetchSpreadsheetStats(token, targetId);
-      handleUpdateSpreadsheetConnection(targetId, targetUrl);
-
-      try {
-        const result = await readAllTablesFromSpreadsheet(token, targetId);
-        setCategories(result.categories);
-        setQuestions((prev) => {
-          const remoteIds = new Set(result.questions.map((q) => q.id));
-          const localUnsynced = prev.filter((q) => !remoteIds.has(q.id));
-          return [...localUnsynced, ...result.questions];
-        });
-        setExamPapers((prev) => {
-          const remoteIds = new Set(result.allExams.map((e) => e.id));
-          const localUnsynced = prev.filter((e) => !remoteIds.has(e.id));
-          return [...localUnsynced, ...result.allExams];
-        });
-        setAuditLogs(result.auditLogs);
-        setHasSyncedSheet(true);
-        setIsOnline(true);
-        showToast(`公用資料庫連線成功！已從「${stats.title}」載入 ${result.categories.length} 個科目、${result.questions.length} 題試題及 ${result.allExams.length} 份試卷。`, 'success');
-      } catch (readErr: any) {
-        setHasSyncedSheet(false);
-        showToast(`試算表「${stats.title}」讀取資料表失敗，請確認試算表架構`, 'warning');
-      }
-    } catch (err: any) {
-      console.error('Reconnect error:', err);
-      setHasSyncedSheet(false);
-      showToast(`連線失敗: ${err.message || '請確認試算表網址或權限'}`, 'error');
-    } finally {
-      setIsReconnectingSheets(false);
-    }
-  };
-
-  const handleSyncMockDataToSheets = async () => {
-    setIsSyncingSheets(true);
-    try {
-      const targetUrl = connectedSpreadsheetUrl || envSheetUrl;
-      const targetId = connectedSpreadsheetId || envSheetId;
-
-      if (!targetId || !targetUrl) {
-        showToast('未設定 Google 試算表網址，請確認 .env 或試算表連結', 'warning');
-        setIsSyncingSheets(false);
-        return;
-      }
-
-      let token = await getAccessToken();
-      if (!token) {
-        showToast('正在開啟 Google 授權視窗，請允許試算表存取權限...', 'info');
-        const signRes = await googleSignIn();
-        token = signRes?.accessToken || null;
-      }
-
-      if (!token) {
-        showToast('Google 帳號授權未完成或登入已取消', 'warning');
-        setIsSyncingSheets(false);
-        return;
-      }
-
-      const questionsToSync = questions;
-      const examsToSync = examPapers;
-
-      const now = formatSheetTimestamp();
-      const newLogId = `#LOG-SYNC-${Date.now().toString().slice(-4)}`;
-      const syncLogEntry: AuditLog = {
-        id: newLogId,
-        action: '題庫試卷完整同步至 Google 試算表',
-        target: `test_bank (${questionsToSync.length} 題), 試卷 (${examsToSync.length} 份)`,
-        operator: currentOperatorName,
-        timestamp: now,
-        status: 'success',
-      };
-      const logsToSync = [syncLogEntry, ...auditLogs];
-
-      showToast('正在將題目與考卷資料寫入 Google 試算表 (test_bank)...', 'info');
-      const result = await syncAllToSpreadsheet(token, targetId, targetUrl, questionsToSync, examsToSync, logsToSync);
-
-      setQuestions(questionsToSync);
-      setExamPapers(examsToSync);
-      setAuditLogs(logsToSync);
-      setHasSyncedSheet(true);
-      handleUpdateSpreadsheetConnection(targetId, targetUrl);
-
-      setNotifications((prev) => [
-        {
-          id: `notif-${Date.now()}`,
-          title: `成功將 ${questionsToSync.length} 筆題庫試題寫入 Google 試算表「test_bank」！`,
-          time: '剛剛',
-          read: false,
-          type: 'success',
-        },
-        ...prev,
-      ]);
-
-      showToast(`✅ 成功將 ${questionsToSync.length} 筆題目與考卷寫入 Google 試算表！`, 'success');
-    } catch (err: any) {
-      console.error('Sync mock data error:', err);
-      showToast(`寫入失敗: ${err.message || '請確認試算表網址或權限'}`, 'error');
-    } finally {
-      setIsSyncingSheets(false);
-    }
-  };
 
   const [notifications, setNotifications] = useState<NotificationItem[]>([
     {
@@ -641,9 +564,6 @@ export default function App() {
     },
   ]);
 
-  // Audit logs - directly read from and written to Google Sheet "log" tab (no hardcoded mock data)
-  const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
-
   // Modal states
   const [isTwoPhaseDeleteOpen, setIsTwoPhaseDeleteOpen] = useState(false);
   const [deleteTargetType, setDeleteTargetType] = useState<'exam' | 'question'>('exam');
@@ -657,7 +577,6 @@ export default function App() {
 
   const [previewingExam, setPreviewingExam] = useState<ExamPaper | null>(null);
   const [isGlobalSearchOpen, setIsGlobalSearchOpen] = useState(false);
-  const [toastMessage, setToastMessage] = useState<string | null>(null);
 
   // Global hotkeys: [ for sidebar, ⌘K for search
   useEffect(() => {
@@ -675,11 +594,6 @@ export default function App() {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, []);
 
-  const showToast = (msg: string, _type?: string) => {
-    setToastMessage(msg);
-    setTimeout(() => setToastMessage(null), 3000);
-  };
-
   // 檢測當前網址是否為作答頁面路由 (/exam/:examId)
   const getInitialExamIdFromUrl = (): string | null => {
     if (typeof window === 'undefined') return null;
@@ -690,7 +604,7 @@ export default function App() {
 
   const [takingExamId, setTakingExamId] = useState<string | null>(getInitialExamIdFromUrl);
   const [activeExam, setActiveExam] = useState<Exam | null>(null);
-  const [isLoadingExam, setIsLoadingExam] = useState(false);
+  const [, setIsLoadingExam] = useState(false);
 
   useEffect(() => {
     const handlePopState = () => {
@@ -703,11 +617,11 @@ export default function App() {
 
   useEffect(() => {
     if (!takingExamId) {
-      setActiveExam(null);
+      queueMicrotask(() => setActiveExam(null));
       return;
     }
     let isCancelled = false;
-    setIsLoadingExam(true);
+    queueMicrotask(() => setIsLoadingExam(true));
     getAssignedExam(takingExamId, examPapers, questions).then((exam) => {
       if (isCancelled) return;
       setIsLoadingExam(false);
@@ -877,11 +791,22 @@ export default function App() {
           await syncExamsOnlyToSpreadsheet(token, targetId, updatedExams);
           showToast(`✅ 已同步更新 Google 試算表 quiz_bank_publish 與 quiz_bank_unpublish！`, 'success');
         }
-      } catch (err: any) {
+      } catch (err) {
         console.warn('Sync published exams error:', err);
       }
     }
     await recordAuditLog(logEntry, token);
+  };
+
+  const acquireGoogleTokenForWrite = async () => {
+    const hasGas = Boolean(getEnvConfiguredScriptUrl());
+    let token = await getAccessToken();
+    if (!hasGas && !token) {
+      showToast('正在開啟 Google 授權視窗，請允許寫入試算表...', 'info');
+      const signRes = await googleSignIn();
+      token = signRes?.accessToken || null;
+    }
+    return { token, hasGas };
   };
 
   // Exam created from modal - directly written to Google Sheet quiz_bank_publish or quiz_bank_unpublish
@@ -909,13 +834,7 @@ export default function App() {
     }
 
     try {
-      const hasGas = Boolean(getEnvConfiguredScriptUrl());
-      let token = await getAccessToken();
-      if (!hasGas && !token) {
-        showToast('正在開啟 Google 授權視窗，請允許寫入試算表...', 'info');
-        const signRes = await googleSignIn();
-        token = signRes?.accessToken || null;
-      }
+      const { token, hasGas } = await acquireGoogleTokenForWrite();
 
       if (hasGas || token) {
         showToast(`正在將考卷 ${newExam.id} 寫入 Google 試算表 (${targetTable})...`, 'info');
@@ -927,10 +846,10 @@ export default function App() {
         await recordAuditLog(logEntry);
         showToast(`考卷 ${newExam.id} 已建立，但尚未設定 NEXT_PUBLIC_GOOGLE_SCRIPT_URL，未能寫入雲端`, 'warning');
       }
-    } catch (err: any) {
+    } catch (err) {
       console.error('Error appending exam to Google Sheets:', err);
       await recordAuditLog(logEntry);
-      showToast(`寫入 Google 試算表失敗: ${err.message || '請確認 NEXT_PUBLIC_GOOGLE_SCRIPT_URL 設定'}`, 'error');
+      showToast(`寫入 Google 試算表失敗: ${(err as Error).message || '請確認 NEXT_PUBLIC_GOOGLE_SCRIPT_URL 設定'}`, 'error');
     }
   };
 
@@ -965,13 +884,7 @@ export default function App() {
     }
 
     try {
-      const hasGas = Boolean(getEnvConfiguredScriptUrl());
-      let token = await getAccessToken();
-      if (!hasGas && !token) {
-        showToast('正在開啟 Google 授權視窗，請允許寫入試算表...', 'info');
-        const signRes = await googleSignIn();
-        token = signRes?.accessToken || null;
-      }
+      const { token, hasGas } = await acquireGoogleTokenForWrite();
 
       if (hasGas || token) {
         showToast(`正在將題目 ${q.id} 寫入 Google 試算表 (test_bank)...`, 'info');
@@ -983,10 +896,10 @@ export default function App() {
         await recordAuditLog(logEntry);
         showToast(`題目 ${q.id} 已建立，但尚未設定 NEXT_PUBLIC_GOOGLE_SCRIPT_URL，未能寫入雲端`, 'warning');
       }
-    } catch (err: any) {
+    } catch (err) {
       console.error('Error appending question to Google Sheets:', err);
       await recordAuditLog(logEntry);
-      showToast(`寫入 Google 試算表失敗: ${err.message || '請確認 NEXT_PUBLIC_GOOGLE_SCRIPT_URL 設定'}`, 'error');
+      showToast(`寫入 Google 試算表失敗: ${(err as Error).message || '請確認 NEXT_PUBLIC_GOOGLE_SCRIPT_URL 設定'}`, 'error');
     }
   };
 
@@ -1007,7 +920,7 @@ export default function App() {
   const deleteModalItems: DeleteItem[] = singleItemToDelete
     ? [singleItemToDelete]
     : deleteTargetType === 'exam'
-    ? selectedExamIds.map((id) => {
+      ? selectedExamIds.map((id) => {
         const ep = examPapers.find((e) => e.id === id);
         return {
           id,
@@ -1015,7 +928,7 @@ export default function App() {
           extraInfo: ep?.status === 'published' ? `已發布 / ${ep.examineeCount || 0}人應試` : `草稿 / ${ep?.questionCount || 0}題`,
         };
       })
-    : selectedQuestionIds.map((id) => {
+      : selectedQuestionIds.map((id) => {
         const q = questions.find((item) => item.id === id);
         return {
           id,
@@ -1069,27 +982,26 @@ export default function App() {
 
     if (targetId) {
       try {
-        const hasGas = Boolean(getEnvConfiguredScriptUrl());
-        let token = await getAccessToken();
-        if (!hasGas && !token) {
-          showToast('正在開啟 Google 授權視窗，請允許寫入試算表...', 'info');
-          const signRes = await googleSignIn();
-          token = signRes?.accessToken || null;
-        }
+        const { token, hasGas } = await acquireGoogleTokenForWrite();
 
         if (hasGas || token) {
-          const nextRowIdx = usersList.length + 1;
-          await appendUserToSpreadsheet(token, targetId, targetUser, nextRowIdx);
+          const isExisting = usersList.some((u) => u.identifier === targetUser.identifier || u.uuid === targetUser.uuid);
+          if (isExisting) {
+            await updateUserInSpreadsheet(token, targetId, targetUser);
+          } else {
+            const nextRowIdx = usersList.length + 1;
+            await appendUserToSpreadsheet(token, targetId, targetUser, nextRowIdx);
+          }
           await recordAuditLog(logEntry, token);
           showToast(`✅ 帳號「${targetUser.identifier}」已成功寫入 Google 試算表 users 資料表！`, 'success');
         } else {
           await recordAuditLog(logEntry);
           showToast(`帳號「${targetUser.identifier}」已於前端建立，但尚未設定 NEXT_PUBLIC_GOOGLE_SCRIPT_URL，未能寫入雲端`, 'warning');
         }
-      } catch (err: any) {
+      } catch (err) {
         console.error('Error appending user to Google Sheets:', err);
         await recordAuditLog(logEntry);
-        showToast(`寫入 Google 試算表失敗: ${err.message || '請確認試算表寫入權限'}`, 'error');
+        showToast(`寫入 Google 試算表失敗: ${(err as Error).message || '請確認試算表寫入權限'}`, 'error');
       }
     } else {
       await recordAuditLog(logEntry);
@@ -1097,16 +1009,100 @@ export default function App() {
     }
   };
 
-  const handleUpdateSelfProfile = (updated: Partial<UserProfile>) => {
-    setCurrentUser((prev) => {
-      if (!prev) return null;
-      const merged = { ...prev, ...updated };
-      if (typeof window !== 'undefined') {
-        sessionStorage.setItem('exam_logged_in_user', JSON.stringify(merged));
+  const handleSaveCategories = async (newCategories: CategoryItem[]) => {
+    setCategories(newCategories);
+    if (typeof window !== 'undefined') {
+      try {
+        localStorage.setItem('quiz_custom_categories', JSON.stringify(newCategories));
+      } catch { }
+    }
+    const targetId = connectedSpreadsheetId || envSheetId;
+    const now = formatSheetTimestamp();
+    const logEntry: AuditLog = {
+      id: `#LOG-CAT-${Date.now().toString().slice(-4)}`,
+      action: `更新學科與分類層級 (${newCategories.length} 個節點)`,
+      target: `categories`,
+      operator: currentOperatorName,
+      timestamp: now,
+      status: 'success',
+    };
+
+    if (targetId) {
+      try {
+        const token = await getAccessToken();
+        const res = await saveCategoriesToSpreadsheet(token, targetId, newCategories);
+        await recordAuditLog(logEntry, token);
+        showToast(res.message, 'success');
+      } catch (err) {
+        console.error('Error saving categories to Google Sheets:', err);
+        await recordAuditLog(logEntry);
+        showToast(`儲存分類失敗: ${(err as Error).message || '請確認試算表寫入權限'}`, 'error');
       }
-      return merged;
+    } else {
+      await recordAuditLog(logEntry);
+      showToast(`分類已更新 (本機暫存)`);
+    }
+  };
+
+  const handleUpdateSelfProfile = async (updated: Partial<UserProfile>) => {
+    if (!currentUser) return;
+    const nowStr = formatSheetTimestamp();
+    const merged: UserProfile = {
+      ...currentUser,
+      ...updated,
+      name: updated.nickname ?? updated.name ?? currentUser.name,
+      nickname: updated.nickname ?? currentUser.nickname,
+      updated_at: nowStr,
+    };
+
+    // 1. 本地狀態即時更新 (React state & sessionStorage)
+    setCurrentUser(merged);
+    if (typeof window !== 'undefined') {
+      sessionStorage.setItem('exam_logged_in_user', JSON.stringify(merged));
+    }
+
+    setUsersList((prev) => {
+      const idx = prev.findIndex((u) => u.identifier === merged.identifier || u.uuid === merged.uuid);
+      if (idx >= 0) {
+        const copy = [...prev];
+        copy[idx] = merged;
+        return copy;
+      }
+      return [merged, ...prev];
     });
-    showToast('已成功更新個人資料設定！', 'success');
+
+    // 2. 同步寫入公用資料庫 (users 資料表)
+    const targetId = connectedSpreadsheetId || envSheetId;
+    if (targetId) {
+      try {
+        const hasGas = Boolean(getEnvConfiguredScriptUrl()) || typeof window !== 'undefined';
+        let token = await getAccessToken();
+        if (!hasGas && !token) {
+          showToast('正在開啟 Google 授權視窗，請允許更新個人資料至試算表...', 'info');
+          const signRes = await googleSignIn();
+          token = signRes?.accessToken || null;
+        }
+
+        await updateUserInSpreadsheet(token, targetId, merged);
+
+        const logEntry: AuditLog = {
+          id: `#LOG-USR-${Date.now().toString().slice(-4)}`,
+          action: `使用者「${merged.identifier}」更新個人設定 (綁定 Google Sheet: ${merged.google_sheet_URL || '未設定'})`,
+          target: `${merged.identifier} (users)`,
+          operator: currentOperatorName,
+          timestamp: nowStr,
+          status: 'success',
+        };
+        await recordAuditLog(logEntry, token);
+
+        showToast('✅ 已成功更新個人設定並同步寫入公用資料庫 users 資料表！', 'success');
+      } catch (err) {
+        console.error('Error updating user in Google Sheets:', err);
+        showToast(`個人設定已於本地儲存，但寫入公用試算表失敗：${(err as Error).message || '連線異常'}`, 'warning');
+      }
+    } else {
+      showToast('已成功更新個人資料設定（本地暫存）！', 'info');
+    }
   };
 
   const handleLogout = () => {
@@ -1150,10 +1146,20 @@ export default function App() {
 
   // 若處於線上作答模式，獨立渲染 ExamClient 考試作答介面
   if (takingExamId) {
+    const handleExitExam = () => {
+      setTakingExamId(null);
+      setActiveExam(null);
+      setActivePage('user-exam-select');
+      if (typeof window !== 'undefined') {
+        window.history.pushState(null, '', '/');
+        window.dispatchEvent(new PopStateEvent('popstate'));
+      }
+    };
+
     if (activeExam) {
       return (
         <div className="min-h-screen bg-[#f8fafc]">
-          <ExamClient exam={activeExam} />
+          <ExamClient exam={activeExam} onExit={handleExitExam} />
         </div>
       );
     }
@@ -1212,9 +1218,8 @@ export default function App() {
 
       {/* Main Content Viewport */}
       <div
-        className={`${
-          collapsedSidebar ? 'pl-16' : 'pl-64'
-        } transition-all duration-150`}
+        className={`${collapsedSidebar ? 'pl-16' : 'pl-64'
+          } transition-all duration-150`}
       >
         <main className="w-full pt-18 px-6 pb-12 bg-[#f7f9fb] min-h-screen">
           {activePage === 'exam-papers' && (
@@ -1244,6 +1249,7 @@ export default function App() {
           {activePage === 'question-bank' && (
             <QuestionBankView
               subjectId={selectedSubject}
+              categories={categories}
               questions={questions}
               selectedQuestionIds={selectedQuestionIds}
               onToggleSelectQuestion={(id) => {
@@ -1265,7 +1271,22 @@ export default function App() {
                 setIsCreateQuestionOpen(true);
               }}
               onDeleteQuestion={handleOpenSingleDeleteQuestion}
+              onNavigateToCategories={() => setActivePage('category-manage')}
               isLoadingData={isLoadingSheetData}
+            />
+          )}
+
+          {/* 管理員介面：學科與分類層級管理 (table: categories) */}
+          {activePage === 'category-manage' && (
+            <CategoryManagementView
+              categories={categories}
+              questions={questions}
+              onSaveCategories={handleSaveCategories}
+              isSyncing={isLoadingSheetData}
+              onNavigateToQuestionBank={(catId) => {
+                setSelectedSubject(String(catId));
+                setActivePage('question-bank');
+              }}
             />
           )}
 
@@ -1310,6 +1331,11 @@ export default function App() {
                 personalQuestions={personalQuestions}
                 currentUser={currentUser}
                 onNavigate={(page) => setActivePage(page as AppPageId)}
+                onOpenUploadExam={() => setIsUploadExamOpen(true)}
+                onExamCreated={(newExam) => {
+                  setPersonalExams((prev) => [newExam, ...prev]);
+                  showToast(`🎉 自選考卷「${newExam.title}」已建立成功並寫入個人資料庫！`, 'success');
+                }}
               />
             </div>
           )}
@@ -1320,6 +1346,13 @@ export default function App() {
               <WrongQuestionsPage
                 currentUser={currentUser}
                 onNavigate={(page) => setActivePage(page as AppPageId)}
+                onStartExam={(exam) => {
+                  setActiveExam(exam);
+                  setTakingExamId(exam.id);
+                  if (typeof window !== 'undefined') {
+                    window.history.pushState(null, '', `/exam/${encodeURIComponent(exam.id)}`);
+                  }
+                }}
               />
             </div>
           )}
@@ -1347,7 +1380,7 @@ export default function App() {
       <ExamGenerationModal
         isOpen={isExamGenerationOpen}
         onClose={() => setIsExamGenerationOpen(false)}
-        selectedQuestions={questions.filter((q) =>
+        selectedQuestions={[...questions, ...personalQuestions].filter((q) =>
           selectedQuestionIds.includes(q.id)
         )}
         onExamCreated={handleExamCreated}
@@ -1373,34 +1406,83 @@ export default function App() {
         onSave={handleSaveQuestion}
         initialQuestion={editingQuestion}
         defaultSubjectId={selectedSubject === 'all' ? 'math' : selectedSubject}
+        categories={categories}
       />
 
       {/* Upload Full Exam Paper Modal */}
       <UploadExamModal
         isOpen={isUploadExamOpen}
         onClose={() => setIsUploadExamOpen(false)}
-        onUploadSuccess={async (importedQuestions, file) => {
-          setQuestions((prev) => [...importedQuestions, ...prev]);
-          setSelectedSubject('all');
-          setActivePage('question-bank');
-          showToast(
-            `✅ 上傳成功！「${file.name}」通過審查，已匯入 ${importedQuestions.length} 筆題目。`,
-            'success'
-          );
+        onUploadSuccess={async (importedQuestions, file, autoGenerateExam, onProgress) => {
+          if (!isAdmin) {
+            // 一般使用者：匯入至個人題庫
+            setPersonalQuestions((prev) => {
+              const combined = [...importedQuestions, ...prev];
+              const map = new Map<string, Question>();
+              combined.forEach((q) => map.set(q.id, q));
+              const unique = Array.from(map.values());
+              if (typeof window !== 'undefined') {
+                try {
+                  localStorage.setItem('quiz_custom_questions', JSON.stringify(unique));
+                } catch { }
+              }
+              return unique;
+            });
 
-          const targetId = connectedSpreadsheetId || envSheetId;
-          const now = formatSheetTimestamp();
-          const logEntry: AuditLog = {
-            id: `#LOG-UPL-${Date.now().toString().slice(-4)}`,
-            action: `上傳整份試卷匯入題庫 (${importedQuestions.length} 題)`,
-            target: `${file.name} (test_bank)`,
-            operator: currentOperatorName,
-            timestamp: now,
-            status: 'success',
-          };
+            // 若有綁定個人 Google Sheet，同步寫入個人試算表 test_bank
+            if (currentUser?.google_sheet_URL) {
+              try {
+                let token = await getAccessToken();
+                if (!token) {
+                  const signRes = await googleSignIn();
+                  token = signRes?.accessToken || null;
+                }
+                if (token) {
+                  await ensurePersonalSpreadsheetTablesExist(token, currentUser.google_sheet_URL);
+                  let rowOffset = personalQuestions.length + 1;
+                  for (let i = 0; i < importedQuestions.length; i++) {
+                    const q = importedQuestions[i];
+                    onProgress?.(i + 1, importedQuestions.length, `正在寫入個人試算表 (${i + 1}/${importedQuestions.length})...`);
+                    await appendQuestionToUserSheet(token, currentUser.google_sheet_URL, q, rowOffset++);
+                  }
+                  showToast('✅ 已同步將題目寫入您的個人 Google 試算表 test_bank！', 'success');
+                }
+              } catch (sheetErr) {
+                console.warn('Sync to personal sheet failed:', sheetErr);
+                showToast(`題目已存入本機個人題庫，但寫入個人試算表失敗：${(sheetErr as Error).message || '連線錯誤'}`, 'warning');
+              }
+            }
 
-          if (targetId) {
-            try {
+            if (autoGenerateExam) {
+              setSelectedQuestionIds(importedQuestions.map((q) => q.id));
+              setIsExamGenerationOpen(true);
+            } else {
+              setActivePage('user-selector');
+            }
+            showToast(
+              `🎉 批次上傳成功！已將「${file.name}」中的 ${importedQuestions.length} 筆題目匯入至您的個人題庫。`,
+              'success'
+            );
+            return;
+          }
+
+          // 管理員公用題庫：啟動同步鎖定，防止換頁覆蓋
+          isSyncingQuestionsRef.current = true;
+          setIsSyncingQuestions(true);
+
+          try {
+            const targetId = connectedSpreadsheetId || envSheetId;
+            const now = formatSheetTimestamp();
+            const logEntry: AuditLog = {
+              id: `#LOG-UPL-${Date.now().toString().slice(-4)}`,
+              action: `批次上傳匯入題庫 (${importedQuestions.length} 題)`,
+              target: `${file.name} (test_bank)`,
+              operator: currentOperatorName,
+              timestamp: now,
+              status: 'success',
+            };
+
+            if (targetId) {
               const hasGas = Boolean(getEnvConfiguredScriptUrl());
               let token = await getAccessToken();
               if (!hasGas && !token) {
@@ -1408,21 +1490,49 @@ export default function App() {
                 token = signRes?.accessToken || null;
               }
               if (hasGas || token) {
-                let rowOffset = questions.length + 1;
-                for (const q of importedQuestions) {
-                  await appendQuestionToSpreadsheet(token, targetId, q, rowOffset++);
-                }
-                await recordAuditLog(logEntry, token);
-                showToast(
-                  `✅ 已將「${file.name}」的 ${importedQuestions.length} 筆題目同步寫入 Google 試算表 test_bank！`,
-                  'success'
+                await batchAppendQuestionsToSpreadsheet(
+                  token,
+                  targetId,
+                  importedQuestions,
+                  questions,
+                  1,
+                  onProgress
                 );
+                await recordAuditLog(logEntry, token);
+              } else {
+                await recordAuditLog(logEntry);
               }
-            } catch (err) {
-              console.warn('Error writing uploaded questions to Google Sheets:', err);
+            } else {
+              await recordAuditLog(logEntry);
             }
-          } else {
-            await recordAuditLog(logEntry);
+
+            // 同步寫入完成後，以題目 ID 為鍵安全合併至記憶體題庫中
+            setQuestions((prev) => {
+              const map = new Map<string, Question>();
+              prev.forEach((q) => { if (q && q.id) map.set(q.id, q); });
+              importedQuestions.forEach((q) => { if (q && q.id) map.set(q.id, q); });
+              return Array.from(map.values());
+            });
+
+            showToast(
+              `✅ 批次上傳成功！「${file.name}」已同步寫入雲端題庫 (${importedQuestions.length} 筆)。`,
+              'success'
+            );
+
+            if (autoGenerateExam) {
+              setSelectedQuestionIds(importedQuestions.map((q) => q.id));
+              setIsExamGenerationOpen(true);
+            } else {
+              setSelectedSubject('all');
+              setActivePage('question-bank');
+            }
+          } catch (err) {
+            console.error('Error writing uploaded questions to Google Sheets:', err);
+            showToast(`寫入 Google 試算表失敗: ${(err as Error).message || '連線錯誤'}`, 'error');
+            throw err;
+          } finally {
+            isSyncingQuestionsRef.current = false;
+            setIsSyncingQuestions(false);
           }
         }}
       />

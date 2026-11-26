@@ -7,7 +7,30 @@ import {
   User,
   signOut,
 } from 'firebase/auth';
-import firebaseConfig from '../../firebase-applet-config.json';
+// 優先從環境變數 (NEXT_PUBLIC_FIREBASE_*) 讀取配置，若無則備援讀取本地 JSON
+function resolveFirebaseConfig() {
+  const envApiKey = process.env.NEXT_PUBLIC_FIREBASE_API_KEY;
+  if (envApiKey) {
+    return {
+      projectId: process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID || '',
+      appId: process.env.NEXT_PUBLIC_FIREBASE_APP_ID || '',
+      apiKey: envApiKey,
+      authDomain: process.env.NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN || '',
+      storageBucket: process.env.NEXT_PUBLIC_FIREBASE_STORAGE_BUCKET || '',
+      messagingSenderId: process.env.NEXT_PUBLIC_FIREBASE_MESSAGING_SENDER_ID || '',
+      oAuthClientId: process.env.NEXT_PUBLIC_FIREBASE_OAUTH_CLIENT_ID || '',
+    };
+  }
+
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    return require('../../firebase-applet-config.json');
+  } catch {
+    return {};
+  }
+}
+
+export const firebaseConfig = resolveFirebaseConfig();
 
 // Initialize Firebase App instance
 const app = getApps().length === 0 ? initializeApp(firebaseConfig) : getApps()[0];
@@ -17,10 +40,10 @@ export const auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.addScope('https://www.googleapis.com/auth/spreadsheets');
 googleProvider.addScope('https://www.googleapis.com/auth/drive.file');
+googleProvider.addScope('https://www.googleapis.com/auth/drive.readonly');
 
 // In-memory token storage (DO NOT store in localStorage or sessionStorage per security guidelines)
 let cachedAccessToken: string | null = null;
-let isSigningIn = false;
 
 /**
  * Initialize Firebase Auth state listener.
@@ -50,8 +73,6 @@ export const initAuth = (
  */
 export const googleSignIn = async (): Promise<{ user: User | null; accessToken: string } | null> => {
   try {
-    isSigningIn = true;
-
     // 1. 優先嘗試 Firebase Auth
     try {
       const result = await signInWithPopup(auth, googleProvider);
@@ -60,10 +81,11 @@ export const googleSignIn = async (): Promise<{ user: User | null; accessToken: 
         cachedAccessToken = credential.accessToken;
         return { user: result.user, accessToken: cachedAccessToken };
       }
-    } catch (fbErr: any) {
+    } catch (fbErr: unknown) {
       // 若為 unauthorized-domain 或 popup-blocked，切換至 Google Identity Services (GIS)
-      console.warn('Firebase Auth popup failed, attempting Google Identity Services (GIS):', fbErr?.code || fbErr?.message);
-      if (fbErr?.code === 'auth/unauthorized-domain' || fbErr?.code === 'auth/popup-blocked' || fbErr?.code === 'auth/operation-not-allowed') {
+      const errObj = fbErr as { code?: string; message?: string };
+      console.warn('Firebase Auth popup failed, attempting Google Identity Services (GIS):', errObj?.code || errObj?.message);
+      if (errObj?.code === 'auth/unauthorized-domain' || errObj?.code === 'auth/popup-blocked' || errObj?.code === 'auth/operation-not-allowed') {
         const gisToken = await requestAccessTokenViaGis();
         if (gisToken) {
           cachedAccessToken = gisToken;
@@ -74,13 +96,36 @@ export const googleSignIn = async (): Promise<{ user: User | null; accessToken: 
     }
 
     return null;
-  } catch (error: any) {
+  } catch (error: unknown) {
     console.error('Google Sign-in failed:', error);
     throw error;
-  } finally {
-    isSigningIn = false;
   }
 };
+
+interface GisTokenResponse {
+  access_token?: string;
+  error?: string;
+  error_description?: string;
+}
+
+interface GisTokenClient {
+  requestAccessToken: () => void;
+}
+
+interface GisWindow extends Window {
+  google?: {
+    accounts?: {
+      oauth2?: {
+        initTokenClient: (config: {
+          client_id: string;
+          scope: string;
+          callback: (resp: GisTokenResponse) => void;
+          error_callback?: (err: { message?: string }) => void;
+        }) => GisTokenClient;
+      };
+    };
+  };
+}
 
 /**
  * 透過 Google Identity Services (GIS) 直接向 Google 取得 OAuth2 Access Token
@@ -94,8 +139,10 @@ export const requestAccessTokenViaGis = async (): Promise<string | null> => {
     throw new Error('未配置 Google oAuthClientId');
   }
 
+  const gisWin = window as unknown as GisWindow;
+
   // 動態加載 GIS SDK
-  if (typeof (window as any).google?.accounts?.oauth2 === 'undefined') {
+  if (typeof gisWin.google?.accounts?.oauth2 === 'undefined') {
     await new Promise<void>((resolve, reject) => {
       const existing = document.getElementById('google-gis-sdk');
       if (existing) {
@@ -116,11 +163,14 @@ export const requestAccessTokenViaGis = async (): Promise<string | null> => {
 
   return new Promise((resolve, reject) => {
     try {
-      const google = (window as any).google;
+      const google = gisWin.google;
+      if (!google?.accounts?.oauth2) {
+        throw new Error('Google Identity Services SDK 未就緒');
+      }
       const client = google.accounts.oauth2.initTokenClient({
         client_id: clientId,
-        scope: 'https://www.googleapis.com/auth/spreadsheets https://www.googleapis.com/auth/drive.file',
-        callback: (resp: any) => {
+        scope: 'https://www.googleapis.com/auth/spreadsheets https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/drive.readonly',
+        callback: (resp: GisTokenResponse) => {
           if (resp.error) {
             reject(new Error(resp.error_description || resp.error));
           } else if (resp.access_token) {
@@ -129,7 +179,7 @@ export const requestAccessTokenViaGis = async (): Promise<string | null> => {
             reject(new Error('未取得有效 Google Access Token'));
           }
         },
-        error_callback: (err: any) => {
+        error_callback: (err: { message?: string }) => {
           reject(new Error(err?.message || 'Google 授權視窗已被關閉或取消'));
         },
       });

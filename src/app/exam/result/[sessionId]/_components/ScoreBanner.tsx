@@ -12,9 +12,10 @@ interface Props {
   autoSubmitted: boolean;
   answers?: Record<string, Answer>;
   onReset?: () => void;
+  onExit?: () => void;
 }
 
-export function ScoreBanner({ exam, autoSubmitted, answers = {}, onReset }: Props) {
+export function ScoreBanner({ exam, autoSubmitted, answers = {}, onReset, onExit }: Props) {
   const saved = useRef(false);
   const [savedUrl, setSavedUrl] = useState('');
   const [warning, setWarning] = useState('');
@@ -22,15 +23,15 @@ export function ScoreBanner({ exam, autoSubmitted, answers = {}, onReset }: Prop
     if (saved.current) return;
     saved.current = true;
     const id = crypto.randomUUID();
-    if (saveExamResult({ version: 1, id, exam, answers, autoSubmitted, submittedAt: new Date().toISOString() })) {
-      setSavedUrl(`/exam/result/${id}`);
-    } else {
-      setWarning('無法儲存結果至本機，請在離開前下載錯題。');
-    }
+    queueMicrotask(() => {
+      if (saveExamResult({ version: 1, id, exam, answers, autoSubmitted, submittedAt: new Date().toISOString() })) {
+        setSavedUrl(`/exam/result/${id}`);
+      } else {
+        setWarning('無法儲存結果至本機，請在離開前下載錯題。');
+      }
+    });
   }, [exam, answers, autoSubmitted]);
 
-  return <ResultReport exam={exam} answers={answers} autoSubmitted={autoSubmitted} onReset={onReset}
+  return <ResultReport exam={exam} answers={answers} autoSubmitted={autoSubmitted} onReset={onReset} onExit={onExit}
     initiallyExpanded={false} savedUrl={savedUrl} warning={warning} />;
 }
-
-export { ScoreBanner as SuccessView };

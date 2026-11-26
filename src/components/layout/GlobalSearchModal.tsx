@@ -23,7 +23,9 @@ export const GlobalSearchModal: React.FC<GlobalSearchModalProps> = ({
 
   useEffect(() => {
     if (isOpen) {
-      setSearchTerm('');
+      queueMicrotask(() => {
+        setSearchTerm('');
+      });
       setTimeout(() => inputRef.current?.focus(), 60);
     }
   }, [isOpen]);
@@ -35,7 +37,7 @@ export const GlobalSearchModal: React.FC<GlobalSearchModalProps> = ({
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen]);
+  }, [isOpen, onClose]);
 
   if (!isOpen) return null;
 

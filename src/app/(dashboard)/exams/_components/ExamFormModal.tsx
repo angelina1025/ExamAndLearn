@@ -1,14 +1,18 @@
 'use client';
 
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { Question, ExamPaper } from '@/types';
 import { formatSheetTimestamp } from '@/utils/formatters';
+import { getSubjectDisplayName } from '@/services/publicSheet';
 
 interface ExamGenerationModalProps {
   isOpen: boolean;
   onClose: () => void;
   selectedQuestions: Question[];
   onExamCreated: (newExam: ExamPaper) => void;
+  targetLabel?: string;
+  idPrefix?: string;
+  mode?: 'create' | 'retest';
 }
 
 export const ExamGenerationModal: React.FC<ExamGenerationModalProps> = ({
@@ -16,6 +20,9 @@ export const ExamGenerationModal: React.FC<ExamGenerationModalProps> = ({
   onClose,
   selectedQuestions,
   onExamCreated,
+  targetLabel,
+  idPrefix,
+  mode = 'create',
 }) => {
   const [step, setStep] = useState<'form' | 'success'>('form');
   const [examTitle, setExamTitle] = useState('');
@@ -43,17 +50,27 @@ export const ExamGenerationModal: React.FC<ExamGenerationModalProps> = ({
         )
       : 0;
 
+  const handleFinish = useCallback(() => {
+    onClose();
+  }, [onClose]);
+
   useEffect(() => {
     if (isOpen) {
-      setStep('form');
-      setExamTitle('');
-      setDescription('');
-      setDuration(calculatedDuration);
-      setDifficultyLv(calculatedDifficulty);
-      setStatus('published');
-      setCreatedExamId(`EXAM-2024-MATH-${String(Math.floor(82 + Math.random() * 50)).padStart(3, '0')}`);
+      queueMicrotask(() => {
+        setStep('form');
+        setExamTitle('');
+        setDescription('');
+        setDuration(calculatedDuration);
+        setDifficultyLv(calculatedDifficulty);
+        setStatus('published');
+        if (idPrefix) {
+          setCreatedExamId(`${idPrefix}${Date.now().toString().slice(-6)}`);
+        } else {
+          setCreatedExamId(`EXAM-2024-MATH-${String(Math.floor(82 + Math.random() * 50)).padStart(3, '0')}`);
+        }
+      });
     }
-  }, [isOpen, calculatedDuration, calculatedDifficulty]);
+  }, [isOpen, calculatedDuration, calculatedDifficulty, idPrefix]);
 
   useEffect(() => {
     if (step === 'success') {
@@ -75,18 +92,25 @@ export const ExamGenerationModal: React.FC<ExamGenerationModalProps> = ({
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen, step]);
+  }, [isOpen, step, handleFinish, onClose]);
 
   if (!isOpen) return null;
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    const firstQ = selectedQuestions[0];
+    const detectedSubjectId = firstQ?.subjectId || firstQ?.category_name || '未分類';
+    const detectedSubjectName =
+      firstQ?.category_name ||
+      getSubjectDisplayName(detectedSubjectId) ||
+      (detectedSubjectId !== '未分類' ? detectedSubjectId : '綜合');
+
     const newExam: ExamPaper = {
       id: createdExamId,
       title: examTitle.trim(),
       description: description.trim(),
-      subject: '數學',
-      subjectId: 'math',
+      subject: detectedSubjectName,
+      subjectId: detectedSubjectId,
       difficultyLv: difficultyLv,
       questionCount: selectedQuestions.length,
       totalScore: totalPoints || 100,
@@ -97,11 +121,11 @@ export const ExamGenerationModal: React.FC<ExamGenerationModalProps> = ({
       questionIds: selectedQuestions.map((q) => q.id),
     };
     onExamCreated(newExam);
+    if (mode === 'retest') {
+      onClose();
+      return;
+    }
     setStep('success');
-  };
-
-  const handleFinish = () => {
-    onClose();
   };
 
   return (
@@ -122,7 +146,9 @@ export const ExamGenerationModal: React.FC<ExamGenerationModalProps> = ({
                 <span className="material-symbols-outlined text-[20px]">assignment_add</span>
               </span>
               <div>
-                <h2 className="text-[18px] text-[#191c1e] font-bold">快速生成考卷</h2>
+                <h2 className="text-[18px] text-[#191c1e] font-bold">
+                  {mode === 'retest' ? '錯題重測試卷設定' : '快速生成考卷'}
+                </h2>
                 <p className="text-[11px] text-[#004ac6] font-semibold">
                   已選 {selectedQuestions.length} 題 / 題庫配分總計 {totalPoints} 分 / 時長總計 {calculatedDuration} 分鐘 / 平均難度 {calculatedDifficulty}
                 </p>
@@ -234,53 +260,57 @@ export const ExamGenerationModal: React.FC<ExamGenerationModalProps> = ({
                 </div>
               </div>
 
-              {/* 試卷狀態與資料表歸屬 */}
-              <div className="flex flex-col gap-1.5">
-                <label className="text-[12px] text-[#191c1e] font-semibold">
-                  試卷狀態與資料表歸屬
-                </label>
-                <div className="grid grid-cols-2 gap-2">
-                  <label
-                    className={`p-2.5 rounded-lg border cursor-pointer flex flex-col gap-1 transition-all ${
-                      status === 'draft'
-                        ? 'border-[#004ac6] bg-[#dbe1ff]/30 text-[#004ac6]'
-                        : 'border-[#c3c6d7]/60 bg-white text-[#434655] hover:bg-[#f2f4f6]'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between">
-                      <span className="text-[13px] font-bold">草稿</span>
-                      <input
-                        type="radio"
-                        name="examStatus"
-                        checked={status === 'draft'}
-                        onChange={() => setStatus('draft')}
-                        className="accent-[#004ac6]"
-                      />
-                    </div>
-                    <span className="text-[11px] text-[#565e74] font-medium">寫在草稿資料表</span>
+              {/* 試卷狀態與資料表歸屬 (錯題重測模式下隱藏，不寫入雲端) */}
+              {mode !== 'retest' && (
+                <div className="flex flex-col gap-1.5">
+                  <label className="text-[12px] text-[#191c1e] font-semibold">
+                    試卷狀態與資料表歸屬
                   </label>
+                  <div className="grid grid-cols-2 gap-2">
+                    <label
+                      className={`p-2.5 rounded-lg border cursor-pointer flex flex-col gap-1 transition-all ${
+                        status === 'draft'
+                          ? 'border-[#004ac6] bg-[#dbe1ff]/30 text-[#004ac6]'
+                          : 'border-[#c3c6d7]/60 bg-white text-[#434655] hover:bg-[#f2f4f6]'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between">
+                        <span className="text-[13px] font-bold">草稿</span>
+                        <input
+                          type="radio"
+                          name="examStatus"
+                          checked={status === 'draft'}
+                          onChange={() => setStatus('draft')}
+                          className="accent-[#004ac6]"
+                        />
+                      </div>
+                      <span className="text-[11px] text-[#565e74] font-medium">寫在草稿資料表</span>
+                    </label>
 
-                  <label
-                    className={`p-2.5 rounded-lg border cursor-pointer flex flex-col gap-1 transition-all ${
-                      status === 'published'
-                        ? 'border-[#137333] bg-[#e6f4ea] text-[#137333]'
-                        : 'border-[#c3c6d7]/60 bg-white text-[#434655] hover:bg-[#f2f4f6]'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between">
-                      <span className="text-[13px] font-bold">正式發布</span>
-                      <input
-                        type="radio"
-                        name="examStatus"
-                        checked={status === 'published'}
-                        onChange={() => setStatus('published')}
-                        className="accent-[#137333]"
-                      />
-                    </div>
-                    <span className="text-[11px] text-[#565e74] font-medium">寫在公用試卷資料表</span>
-                  </label>
+                    <label
+                      className={`p-2.5 rounded-lg border cursor-pointer flex flex-col gap-1 transition-all ${
+                        status === 'published'
+                          ? 'border-[#137333] bg-[#e6f4ea] text-[#137333]'
+                          : 'border-[#c3c6d7]/60 bg-white text-[#434655] hover:bg-[#f2f4f6]'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between">
+                        <span className="text-[13px] font-bold">正式發布</span>
+                        <input
+                          type="radio"
+                          name="examStatus"
+                          checked={status === 'published'}
+                          onChange={() => setStatus('published')}
+                          className="accent-[#137333]"
+                        />
+                      </div>
+                      <span className="text-[11px] text-[#565e74] font-medium">
+                        寫入{targetLabel || '公用試卷資料表'}
+                      </span>
+                    </label>
+                  </div>
                 </div>
-              </div>
+              )}
             </div>
 
             <div className="flex items-center justify-end gap-3 pt-2 border-t border-[#c3c6d7]/20 shrink-0">
@@ -295,8 +325,10 @@ export const ExamGenerationModal: React.FC<ExamGenerationModalProps> = ({
                 type="submit"
                 className="flex items-center gap-1.5 px-5 py-2 rounded-lg bg-[#004ac6] hover:bg-[#2563eb] text-white text-[13px] font-semibold shadow-sm transition-colors cursor-pointer"
               >
-                <span className="material-symbols-outlined text-[18px]">verified</span>
-                <span>確認建立考卷</span>
+                <span className="material-symbols-outlined text-[18px]">
+                  {mode === 'retest' ? 'play_arrow' : 'verified'}
+                </span>
+                <span>{mode === 'retest' ? '開始考試' : '確認建立考卷'}</span>
               </button>
             </div>
           </form>
@@ -318,7 +350,7 @@ export const ExamGenerationModal: React.FC<ExamGenerationModalProps> = ({
             <h2 className="text-[20px] text-[#191c1e] font-bold">已成功生成試卷！</h2>
             <p className="text-[13px] text-[#434655]">
               {status === 'published'
-                ? '測驗組卷完成，已正式發布並寫入「公用試卷資料表」。'
+                ? `測驗組卷完成，已正式發布並寫入「${targetLabel || '公用試卷資料表'}」。`
                 : '測驗組卷完成，已存為草稿並寫入「草稿資料表」。'}
             </p>
           </div>
@@ -338,7 +370,7 @@ export const ExamGenerationModal: React.FC<ExamGenerationModalProps> = ({
             <div className="flex justify-between items-center text-[#434655] text-[12px]">
               <span>狀態與儲存:</span>
               <span className={`text-[12px] font-semibold ${status === 'published' ? 'text-[#137333]' : 'text-[#b06000]'}`}>
-                {status === 'published' ? '發布 (公用試卷資料表)' : '草稿 (草稿資料表)'}
+                {status === 'published' ? `發布 (${targetLabel || '公用試卷資料表'})` : '草稿 (草稿資料表)'}
               </span>
             </div>
           </div>

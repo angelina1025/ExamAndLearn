@@ -1,11 +1,42 @@
 'use client';
 
 import React, { useState, useMemo } from 'react';
-import { Question, SubjectId, SubjectFilter, QuestionType, DifficultyLevel, ColumnVisibilityState } from '@/types';
+import { Question, SubjectFilter, QuestionType, ColumnVisibilityState, CategoryItem } from '@/types';
 import { ColumnVisibilityMenu } from '@/app/(dashboard)/questions/_components/ColumnVisibilityMenu';
+import { buildCategoryBreadcrumb, getAllDescendantCategoryIds } from '@/utils/categoryTree';
+import { SortArrow } from '@/components/common/SortArrow';
+import { TablePagination } from '@/components/common/TablePagination';
+
+const SUBJECT_TITLES: Record<SubjectFilter, string> = {
+  all: '題目列表總表 (全部科目)',
+  math: '數學科 (Math)',
+  chinese: '國文科 (Chinese)',
+  english: '英文科 (English)',
+  physics: '自然 (物理)',
+  chemistry: '自然 (化學)',
+  biology: '自然 (生物)',
+  astronomy: '自然 (天文)',
+  civics: '社會 (公民)',
+  geography: '社會 (地理)',
+  history: '社會 (歷史)',
+};
+
+const SUBJECT_SHORT_NAMES: Record<string, string> = {
+  math: '數學',
+  chinese: '國文',
+  english: '英文',
+  physics: '物理',
+  chemistry: '化學',
+  biology: '生物',
+  astronomy: '天文',
+  civics: '公民',
+  geography: '地理',
+  history: '歷史',
+};
 
 interface QuestionBankViewProps {
   subjectId?: SubjectFilter;
+  categories?: CategoryItem[];
   questions?: Question[];
   selectedQuestionIds?: string[];
   onToggleSelectQuestion?: (id: string) => void;
@@ -17,11 +48,13 @@ interface QuestionBankViewProps {
   onViewQuestion?: (q: Question) => void;
   onEditQuestion?: (q: Question) => void;
   onDeleteQuestion?: (q: Question) => void;
+  onNavigateToCategories?: () => void;
   isLoadingData?: boolean;
 }
 
 export const QuestionBankView: React.FC<QuestionBankViewProps> = ({
   subjectId = 'all',
+  categories = [],
   questions = [],
   selectedQuestionIds = [],
   onToggleSelectQuestion = () => {},
@@ -33,6 +66,7 @@ export const QuestionBankView: React.FC<QuestionBankViewProps> = ({
   onViewQuestion = () => {},
   onEditQuestion = () => {},
   onDeleteQuestion = () => {},
+  onNavigateToCategories,
   isLoadingData,
 }) => {
   const [activeTab, setActiveTab] = useState<QuestionType>('all');
@@ -61,30 +95,9 @@ export const QuestionBankView: React.FC<QuestionBankViewProps> = ({
     setCurrentPage(1);
   };
 
-  const renderSortArrow = (field: QuestionSortField) => {
-    const isCurrent = sortField === field;
-    const isAsc = isCurrent && sortOrder === 'asc';
-    const isDesc = isCurrent && sortOrder === 'desc';
-
-    return (
-      <span className="inline-flex flex-col -space-y-1 text-[#434655]/50 group-hover:text-[#004ac6] transition-colors ml-0.5">
-        <span
-          className={`material-symbols-outlined text-[12px] leading-none transition-colors ${
-            isAsc ? 'text-[#004ac6] font-bold' : isCurrent ? 'text-[#c3c6d7] opacity-30' : ''
-          }`}
-        >
-          arrow_drop_up
-        </span>
-        <span
-          className={`material-symbols-outlined text-[12px] leading-none transition-colors ${
-            isDesc ? 'text-[#004ac6] font-bold' : isCurrent ? 'text-[#c3c6d7] opacity-30' : ''
-          }`}
-        >
-          arrow_drop_down
-        </span>
-      </span>
-    );
-  };
+  const renderSortArrow = (field: QuestionSortField) => (
+    <SortArrow isCurrent={sortField === field} sortOrder={sortOrder} />
+  );
 
   // Column visibility state
   const [showColumnMenu, setShowColumnMenu] = useState(false);
@@ -99,40 +112,66 @@ export const QuestionBankView: React.FC<QuestionBankViewProps> = ({
     actions: true,
   });
 
-  const subjectTitles: Record<SubjectFilter, string> = {
-    all: '題目列表總表 (全部科目)',
-    math: '數學科 (Math)',
-    chinese: '國文科 (Chinese)',
-    english: '英文科 (English)',
-    physics: '自然 (物理)',
-    chemistry: '自然 (化學)',
-    biology: '自然 (生物)',
-    astronomy: '自然 (天文)',
-    civics: '社會 (公民)',
-    geography: '社會 (地理)',
-    history: '社會 (歷史)',
-  };
-
-  const subjectShortNames: Record<SubjectId, string> = {
-    math: '數學',
-    chinese: '國文',
-    english: '英文',
-    physics: '物理',
-    chemistry: '化學',
-    biology: '生物',
-    astronomy: '天文',
-    civics: '公民',
-    geography: '地理',
-    history: '歷史',
-  };
-
   // Real mock data questions for current subject or all subjects
   const currentSubjectQuestions = useMemo(() => {
     if (subjectId === 'all') {
       return questions;
     }
+
+    const numId = Number(subjectId);
+    if (!isNaN(numId) && numId > 0 && categories && categories.length > 0) {
+      const allIds = new Set<number>([numId, ...getAllDescendantCategoryIds(numId, categories)]);
+      const matchedCat = categories.find((c) => c.id === numId);
+      return questions.filter((q) => {
+        if (q.categoryId && allIds.has(Number(q.categoryId))) return true;
+        if (matchedCat && (q.subjectId === matchedCat.categories_name || q.category_name === matchedCat.categories_name)) {
+          return true;
+        }
+        return false;
+      });
+    }
+
+    const mappedChineseName = SUBJECT_SHORT_NAMES[subjectId];
+    const matchedByName = categories?.find(
+      (c) => c.categories_name === subjectId || (mappedChineseName && c.categories_name === mappedChineseName)
+    );
+    if (matchedByName) {
+      const allIds = new Set<number>([matchedByName.id, ...getAllDescendantCategoryIds(matchedByName.id, categories)]);
+      return questions.filter((q) => {
+        if (q.categoryId && allIds.has(Number(q.categoryId))) return true;
+        return (
+          q.subjectId === subjectId ||
+          q.category_name === subjectId ||
+          (mappedChineseName && (q.subjectId === mappedChineseName || q.category_name === mappedChineseName))
+        );
+      });
+    }
+
     return questions.filter((q) => q.subjectId === subjectId);
-  }, [questions, subjectId]);
+  }, [questions, subjectId, categories]);
+
+  const displaySubjectTitle = useMemo(() => {
+    if (subjectId === 'all') return '題目列表總表';
+
+    const numId = Number(subjectId);
+    if (!isNaN(numId) && numId > 0 && categories && categories.length > 0) {
+      const breadcrumb = buildCategoryBreadcrumb(numId, categories);
+      if (breadcrumb) return breadcrumb;
+    }
+
+    const mappedChineseName = SUBJECT_SHORT_NAMES[subjectId];
+    const matchedByName = categories?.find(
+      (c) => c.categories_name === subjectId || (mappedChineseName && c.categories_name === mappedChineseName)
+    );
+    if (matchedByName) {
+      const breadcrumb = buildCategoryBreadcrumb(matchedByName.id, categories);
+      if (breadcrumb) return breadcrumb;
+    }
+
+    if (subjectId in SUBJECT_TITLES) return SUBJECT_TITLES[subjectId as keyof typeof SUBJECT_TITLES]?.split(' ')[0] || String(subjectId);
+
+    return String(subjectId);
+  }, [subjectId, categories]);
 
   // Actual dynamic counts from mock data
   const totalSubjectCount = currentSubjectQuestions.length;
@@ -222,7 +261,7 @@ export const QuestionBankView: React.FC<QuestionBankViewProps> = ({
         <div className="flex flex-col gap-1">
           <div className="flex items-center gap-3">
             <h1 className="text-[24px] leading-[32px] text-[#191c1e] font-bold tracking-tight">
-              {subjectId === 'all' ? '題目列表總表' : (subjectTitles[subjectId]?.split(' ')[0] || '數學科')}
+              {displaySubjectTitle}
             </h1>
           </div>
         </div>
@@ -265,6 +304,18 @@ export const QuestionBankView: React.FC<QuestionBankViewProps> = ({
             <span className="material-symbols-outlined text-[18px]">add</span>
             <span>新增題目</span>
           </button>
+
+          {/* Category Management Button */}
+          {onNavigateToCategories && (
+            <button
+              onClick={onNavigateToCategories}
+              className="flex items-center gap-1.5 px-3 py-1.5 bg-white border border-[#c3c6d7] text-[#191c1e] text-[14px] font-medium rounded-lg hover:bg-[#f2f4f6] shadow-xs transition-colors cursor-pointer"
+              type="button"
+            >
+              <span className="material-symbols-outlined text-[18px] text-[#004ac6]">account_tree</span>
+              <span>分類管理</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -574,7 +625,7 @@ export const QuestionBankView: React.FC<QuestionBankViewProps> = ({
                         <div className="flex items-center gap-1.5 flex-wrap">
                           {subjectId === 'all' && (
                             <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#dae2fd] text-[#004ac6] font-sans font-medium tracking-normal shrink-0">
-                              {subjectShortNames[q.subjectId] || q.subjectId}
+                              {SUBJECT_SHORT_NAMES[q.subjectId] || q.subjectId}
                             </span>
                           )}
                           <span>{q.id}</span>
@@ -767,61 +818,17 @@ export const QuestionBankView: React.FC<QuestionBankViewProps> = ({
           </div>
 
           {/* Right page buttons generated dynamically */}
-          <div className="flex items-center gap-1">
-            <button
-              onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
-              disabled={safeCurrentPage === 1}
-              className="p-1 rounded text-[#434655] hover:bg-[#eceef0] disabled:opacity-30 disabled:cursor-not-allowed flex items-center cursor-pointer"
-              type="button"
-            >
-              <span className="material-symbols-outlined text-[18px]">chevron_left</span>
-            </button>
-
-            {Array.from({ length: totalPages }, (_, i) => i + 1).map((page) => (
-              <button
-                key={page}
-                onClick={() => setCurrentPage(page)}
-                className={`w-8 h-8 rounded text-[12px] font-semibold cursor-pointer transition-colors ${
-                  safeCurrentPage === page
-                    ? 'bg-[#004ac6] text-white'
-                    : 'hover:bg-[#eceef0] text-[#191c1e]'
-                }`}
-                type="button"
-              >
-                {page}
-              </button>
-            ))}
-
-            <button
-              onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
-              disabled={safeCurrentPage >= totalPages}
-              className="p-1 rounded text-[#191c1e] hover:bg-[#eceef0] disabled:opacity-30 disabled:cursor-not-allowed flex items-center cursor-pointer"
-              type="button"
-            >
-              <span className="material-symbols-outlined text-[18px]">chevron_right</span>
-            </button>
-
-            {totalPages > 1 && (
-              <div className="flex items-center gap-1 ml-2 text-[#434655] text-[13px]">
-                <span>跳至</span>
-                <input
-                  className="w-12 text-center bg-[#f2f4f6] rounded py-0.5 text-[#191c1e] font-mono text-[12px] border-0 focus:ring-1 focus:ring-[#004ac6]"
-                  max={totalPages}
-                  min={1}
-                  type="number"
-                  value={jumpPage}
-                  onChange={(e) => setJumpPage(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') {
-                      const p = Math.max(1, Math.min(totalPages, Number(jumpPage) || 1));
-                      setCurrentPage(p);
-                    }
-                  }}
-                />
-                <span>頁</span>
-              </div>
-            )}
-          </div>
+          <TablePagination
+            currentPage={safeCurrentPage}
+            totalPages={totalPages}
+            onPageChange={setCurrentPage}
+            jumpToPageInput={jumpPage}
+            onJumpToPageInputChange={setJumpPage}
+            onJumpToPageSubmit={() => {
+              const p = Math.max(1, Math.min(totalPages, Number(jumpPage) || 1));
+              setCurrentPage(p);
+            }}
+          />
         </div>
       </div>
     </div>

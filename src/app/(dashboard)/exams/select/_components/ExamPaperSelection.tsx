@@ -1,13 +1,14 @@
 'use client';
 
 import { useEffect, useMemo, useState } from 'react';
+import { useRouter } from 'next/navigation';
 import type { ExamPaper, SubjectId, UserProfile } from '@/types';
 import { clearSession } from '@/contexts/examStorage';
 import { SheetBindGuardModal } from '@/components/common/SheetBindGuardModal';
 import { ensurePersonalSpreadsheetTablesExist } from '@/services/userSheet';
 import { getAccessToken, googleSignIn } from '@/services/googleAuth';
 
-const SUBJECT_LABELS: Record<SubjectId, string> = {
+const SUBJECT_LABELS: Record<string, string> = {
   chinese: '國文',
   english: '英文',
   math: '數學',
@@ -47,6 +48,7 @@ export function ExamPaperSelection({
   currentUser?: UserProfile | null;
   onNavigate?: (page: string) => void;
 }) {
+  const router = useRouter();
   const [paperTab, setPaperTab] = useState<'public' | 'private'>(() => {
     if (typeof window !== 'undefined') {
       const saved = sessionStorage.getItem('exam_paper_tab');
@@ -86,11 +88,12 @@ export function ExamPaperSelection({
         ? `🎉 成功為試算表建立標準分頁：${res.createdSheets.join(', ')}，並填入公用格式標題！`
         : `✅ 試算表格式已符合規範（test_bank, quiz_bank_publish, quiz_bank_unpublish, log）！`;
       setInitSheetMessage(msg);
-    } catch (err: any) {
-      if (err?.code === 'auth/unauthorized-domain' || err?.message?.includes('auth/unauthorized-domain')) {
+    } catch (err: unknown) {
+      const error = err as { code?: string; message?: string };
+      if (error?.code === 'auth/unauthorized-domain' || error?.message?.includes('auth/unauthorized-domain')) {
         setInitSheetMessage('⚠️ 本地開發環境 (localhost) 尚未列入 Firebase 授權網域。建議直接點擊「一鍵複製標準範本」，在您的 Google 雲端秒速建立完整標準試算表！');
       } else {
-        setInitSheetMessage(`建立失敗: ${err.message || '未知錯誤'}`);
+        setInitSheetMessage(`建立失敗: ${error?.message || '未知錯誤'}`);
       }
     } finally {
       setIsInitializingSheet(false);
@@ -104,7 +107,7 @@ export function ExamPaperSelection({
     } else if (!hasBoundSheet && typeof window !== 'undefined') {
       try {
         custom = JSON.parse(localStorage.getItem('quiz_custom_exams') || '[]');
-      } catch {}
+      } catch { }
     }
     const markedCustom = custom.map((p) => ({ ...p, sourceScope: 'private' as const }));
     const markedPublic = papers.map((p) => ({ ...p, sourceScope: 'public' as const }));
@@ -115,7 +118,9 @@ export function ExamPaperSelection({
       seen.add(p.id);
       return true;
     });
-    setAllPapers(unique);
+    queueMicrotask(() => {
+      setAllPapers(unique);
+    });
   }, [papers, personalPapers, hasBoundSheet]);
 
   const handleTabChange = (newTab: 'public' | 'private') => {
@@ -178,8 +183,8 @@ export function ExamPaperSelection({
           setIsGuardModalOpen(false);
           if (onNavigate) {
             onNavigate('user-settings');
-          } else if (typeof window !== 'undefined') {
-            window.location.href = '/profile';
+          } else {
+            router.push('/profile');
           }
         }}
       />
@@ -197,22 +202,20 @@ export function ExamPaperSelection({
             <button
               type="button"
               onClick={() => handleTabChange('public')}
-              className={`px-5 py-2 rounded-lg text-sm font-bold transition-all ${
-                paperTab === 'public'
-                  ? 'bg-white text-[#004ac6] shadow-sm'
-                  : 'text-[#434655] hover:text-[#191c1d]'
-              }`}
+              className={`px-5 py-2 rounded-lg text-sm font-bold transition-all ${paperTab === 'public'
+                ? 'bg-white text-[#004ac6] shadow-sm'
+                : 'text-[#434655] hover:text-[#191c1d]'
+                }`}
             >
               公用試卷
             </button>
             <button
               type="button"
               onClick={() => handleTabChange('private')}
-              className={`px-5 py-2 rounded-lg text-sm font-bold transition-all ${
-                paperTab === 'private'
-                  ? 'bg-white text-[#004ac6] shadow-sm'
-                  : 'text-[#434655] hover:text-[#191c1d]'
-              }`}
+              className={`px-5 py-2 rounded-lg text-sm font-bold transition-all ${paperTab === 'private'
+                ? 'bg-white text-[#004ac6] shadow-sm'
+                : 'text-[#434655] hover:text-[#191c1d]'
+                }`}
             >
               私人試卷
             </button>
@@ -244,7 +247,11 @@ export function ExamPaperSelection({
                 className="mt-2 min-h-11 w-full rounded-lg border border-outline-variant bg-white px-3 font-normal text-on-surface outline-none focus:border-primary focus:ring-2 focus:ring-primary/20"
               >
                 <option value="all">所有科目</option>
-                {subjects.map((item) => <option key={item} value={item}>{SUBJECT_LABELS[item]}</option>)}
+                {subjects.map((item) => {
+                  const paperMatch = allPapers.find((p) => p.subjectId === item);
+                  const label = SUBJECT_LABELS[item] || paperMatch?.subject || item;
+                  return <option key={item} value={item}>{label}</option>;
+                })}
               </select>
             </label>
             <label className="text-sm font-semibold text-on-surface-variant">
@@ -278,7 +285,7 @@ export function ExamPaperSelection({
                     </div>
                     <p className="font-semibold text-slate-800 text-base">目前您的個人 Google 試算表中尚無已發布的試卷（0 份）</p>
                     <p className="text-xs text-slate-500 max-w-md leading-relaxed">
-                      若您的 Google 試算表剛建立且只有空白「工作表1」，請點擊下方按鈕進行 Google 授權並一鍵建立 4 張標準分頁（test_bank、quiz_bank_publish、quiz_bank_unpublish、log）。
+                      若您的 Google 試算表剛建立且只有空白「工作表1」，請點擊下方按鈕進行 Google 授權並一鍵建立個人題庫（包含 test_bank、quiz_bank_publish、quiz_bank_unpublish、log 四張分頁）。
                     </p>
                     <div className="flex flex-wrap items-center justify-center gap-3 mt-2">
                       <button
@@ -288,7 +295,7 @@ export function ExamPaperSelection({
                         className="px-4 py-2 bg-[#004ac6] hover:bg-[#003ea8] text-white text-xs font-semibold rounded-lg shadow-sm transition-colors cursor-pointer disabled:opacity-50 inline-flex items-center gap-1.5"
                       >
                         <span className="material-symbols-outlined text-[16px]">playlist_add</span>
-                        <span>{isInitializingSheet ? '正在建立標準分頁與標題…' : '🛠️ 在我的 Google Sheet 建立標準分頁'}</span>
+                        <span>{isInitializingSheet ? '正在建立個人題庫…' : '🛠️ 一鍵建立個人題庫'}</span>
                       </button>
                       {onNavigate && (
                         <button
@@ -337,11 +344,10 @@ export function ExamPaperSelection({
                       type="button"
                       onClick={() => selectPaper(paper)}
                       aria-pressed={selected}
-                      className={`shrink-0 self-start sm:self-center min-w-[96px] h-10 rounded-lg px-4 py-2 text-sm font-bold transition-colors cursor-pointer whitespace-nowrap ${
-                        selected
-                          ? 'bg-[#004ac6] border border-[#004ac6] text-white shadow-sm'
-                          : 'border border-[#004ac6] text-[#004ac6] bg-white hover:bg-[#eef3ff]'
-                      }`}
+                      className={`shrink-0 self-start sm:self-center min-w-[96px] h-10 rounded-lg px-4 py-2 text-sm font-bold transition-colors cursor-pointer whitespace-nowrap ${selected
+                        ? 'bg-[#004ac6] border border-[#004ac6] text-white shadow-sm'
+                        : 'border border-[#004ac6] text-[#004ac6] bg-white hover:bg-[#eef3ff]'
+                        }`}
                     >
                       {selected ? '已選擇' : '選擇試卷'}
                     </button>
@@ -376,10 +382,8 @@ export function ExamPaperSelection({
                       }
                     })();
 
-                    if (isCompleted) {
-                      if (window.confirm(`試卷「${selectedPaper.title}」先前已作答完成（或作答時間已結束）。\n\n是否清除舊紀錄重新開始測驗？\n（按「確定」重新作答，按「取消」查看上次成績結果）`)) {
-                        clearSession(selectedPaper.id);
-                      }
+                    if (isCompleted && window.confirm(`試卷「${selectedPaper.title}」先前已作答完成（或作答時間已結束）。\n\n是否清除舊紀錄重新開始測驗？\n（按「確定」重新作答，按「取消」查看上次成績結果）`)) {
+                      clearSession(selectedPaper.id);
                     }
 
                     if (onStartExam) {

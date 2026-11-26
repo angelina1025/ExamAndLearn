@@ -1,7 +1,8 @@
 'use client';
 
 import React, { useState, useMemo } from 'react';
-import { Question, UserProfile } from '@/types';
+import { useRouter } from 'next/navigation';
+import { Question, ExamPaper, UserProfile } from '@/types';
 import { INITIAL_QUESTIONS } from '@/data/initialData';
 import {
   SourceTab,
@@ -10,14 +11,19 @@ import {
 import { QuestionPickerList } from '@/app/(dashboard)/selector/_components/QuestionPickerList';
 import { AssemblySummaryBar } from '@/app/(dashboard)/selector/_components/AssemblySummaryBar';
 import { SheetBindGuardModal } from '@/components/common/SheetBindGuardModal';
-import { ensurePersonalSpreadsheetTablesExist } from '@/services/userSheet';
+import { ExamGenerationModal } from '@/app/(dashboard)/exams/_components/ExamFormModal';
+import { QuestionDetailModal } from '@/app/(dashboard)/questions/_components/QuestionDetailModal';
+import { ensurePersonalSpreadsheetTablesExist, appendExamToUserSheet } from '@/services/userSheet';
 import { getAccessToken, googleSignIn } from '@/services/googleAuth';
+import { verifyUserSessionActive } from '@/services/publicSheet';
 
 interface QuestionSelectorPageProps {
   questions?: Question[];
   personalQuestions?: Question[];
   currentUser?: UserProfile | null;
   onNavigate?: (page: string) => void;
+  onOpenUploadExam?: () => void;
+  onExamCreated?: (newExam: ExamPaper) => void;
 }
 
 export default function QuestionSelectorPage({
@@ -25,7 +31,10 @@ export default function QuestionSelectorPage({
   personalQuestions: propPersonalQuestions,
   currentUser,
   onNavigate,
+  onOpenUploadExam,
+  onExamCreated: onExamCreatedProp,
 }: QuestionSelectorPageProps = {}) {
+  const router = useRouter();
   const user = currentUser ?? (() => {
     if (typeof window === 'undefined') return null;
     try {
@@ -59,8 +68,8 @@ export default function QuestionSelectorPage({
         ? `🎉 成功為試算表建立標準分頁：${res.createdSheets.join(', ')}，並填入公用格式標題！`
         : `✅ 試算表格式已符合規範（test_bank, quiz_bank_publish, quiz_bank_unpublish, log）！`;
       setInitSheetMessage(msg);
-    } catch (err: any) {
-      setInitSheetMessage(`建立失敗: ${err.message || '未知錯誤'}`);
+    } catch (err) {
+      setInitSheetMessage(`建立失敗: ${(err as Error).message || '未知錯誤'}`);
     } finally {
       setIsInitializingSheet(false);
     }
@@ -92,6 +101,17 @@ export default function QuestionSelectorPage({
 
   const currentQuestions = source === 'public' ? publicQuestions : personalQuestions;
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [isExamModalOpen, setIsExamModalOpen] = useState(false);
+  const [previewQuestion, setPreviewQuestion] = useState<Question | null>(null);
+
+  const handleToggleSelectAll = (filteredIds: string[]) => {
+    const allSelected = filteredIds.every((id) => selectedIds.includes(id));
+    if (allSelected) {
+      setSelectedIds((prev) => prev.filter((id) => !filteredIds.includes(id)));
+    } else {
+      setSelectedIds((prev) => Array.from(new Set([...prev, ...filteredIds])));
+    }
+  };
 
   const handleGoToPublicExams = () => {
     setIsGuardModalOpen(false);
@@ -100,8 +120,8 @@ export default function QuestionSelectorPage({
     }
     if (onNavigate) {
       onNavigate('user-exam-select');
-    } else if (typeof window !== 'undefined') {
-      window.location.href = '/exams/select';
+    } else {
+      router.push('/exams/select');
     }
   };
 
@@ -109,17 +129,15 @@ export default function QuestionSelectorPage({
     setIsGuardModalOpen(false);
     if (onNavigate) {
       onNavigate('user-settings');
-    } else if (typeof window !== 'undefined') {
-      window.location.href = '/profile';
+    } else {
+      router.push('/profile');
     }
   };
 
   const handleSourceChange = (newSource: QuestionSourceScope) => {
-    if (newSource === 'private') {
-      if (!hasBoundSheet) {
-        setIsGuardModalOpen(true);
-        return;
-      }
+    if (newSource === 'private' && !hasBoundSheet) {
+      setIsGuardModalOpen(true);
+      return;
     }
     setSource(newSource);
   };
@@ -139,36 +157,57 @@ export default function QuestionSelectorPage({
     }
 
     if (selectedQuestions.length === 0) return;
-    const newId = `CUSTOM-${Date.now().toString().slice(-6)}`;
-    const newPaper = {
-      id: newId,
-      title: `自選組卷測驗 (${selectedQuestions.length} 題)`,
-      description: `考生自主挑選 ${selectedQuestions.length} 題之自選組卷`,
-      subject: selectedQuestions[0]?.subjectId || '綜合',
-      subjectId: selectedQuestions[0]?.subjectId || 'math',
-      difficultyLv: 3,
-      questionCount: selectedQuestions.length,
-      totalScore: selectedQuestions.reduce((s, q) => s + q.points, 0),
-      durationMinutes: Math.max(10, selectedQuestions.reduce((s, q) => s + (q.time ?? 1), 0)),
-      createdAt: new Date().toISOString().slice(0, 16).replace('T', ' '),
-      status: 'published' as const,
-      questionIds: selectedIds,
-      sourceScope: 'private' as const,
+    setIsExamModalOpen(true);
+  };
+
+  const handleExamCreated = async (newExam: ExamPaper) => {
+    const personalExam: ExamPaper = {
+      ...newExam,
+      sourceScope: 'private',
     };
 
+    // 1. 寫入本地 localStorage (支援離線與即時瀏覽)
     if (typeof window !== 'undefined') {
       try {
         const existing = JSON.parse(localStorage.getItem('quiz_custom_exams') || '[]');
-        existing.unshift(newPaper);
-        localStorage.setItem('quiz_custom_exams', JSON.stringify(existing));
+        const updated = [personalExam, ...existing.filter((e: ExamPaper) => e.id !== personalExam.id)];
+        localStorage.setItem('quiz_custom_exams', JSON.stringify(updated));
       } catch (err) {
-        console.error('Failed to save custom exam:', err);
-      }
-
-      if (window.confirm(`🎉 試卷「${newPaper.title}」已組卷成功！\n共 ${selectedQuestions.length} 題，總分 ${newPaper.totalScore} 分。\n個人題庫可離線使用與自由編輯。\n\n是否立即前往開始測驗？`)) {
-        window.location.href = `/exam/${newPaper.id}`;
+        console.error('Failed to save custom exam to localStorage:', err);
       }
     }
+
+    // 2. 寫入個人 Google 試算表 (quiz_bank_publish 或 quiz_bank_unpublish)
+    if (user?.google_sheet_URL) {
+      if (user.identifier && user.current_session_id) {
+        const sessionCheck = await verifyUserSessionActive(user.identifier, user.current_session_id);
+        if (!sessionCheck.isValid) {
+          alert('⚠️ 偵測到您的帳號已於其他裝置登入！\n為避免資料覆蓋，已取消寫入個人 Google 試算表。\n試卷已安全暫存於此瀏覽器本地。');
+          onExamCreatedProp?.(personalExam);
+          setSelectedIds([]);
+          return;
+        }
+      }
+
+      try {
+        let token = await getAccessToken();
+        if (!token) {
+          try {
+            const signRes = await googleSignIn();
+            token = signRes?.accessToken || null;
+          } catch {
+            // 使用者取消或在離線環境，若有 GAS 仍可嘗試寫入
+          }
+        }
+        await appendExamToUserSheet(token, user.google_sheet_URL, personalExam);
+      } catch (err) {
+        console.error('Failed to sync custom exam to personal Google Sheet:', err);
+      }
+    }
+
+    // 3. 通知上層元件並清空已選題目
+    onExamCreatedProp?.(personalExam);
+    setSelectedIds([]);
   };
 
   return (
@@ -211,14 +250,26 @@ export default function QuestionSelectorPage({
         </div>
       )}
 
-      <div className="flex items-center justify-between">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
           <h1 className="text-xl font-extrabold text-[#191c1d]">題目選擇與組卷</h1>
           <p className="text-xs text-[#434655] mt-1">
             從公用或私人題庫挑選題目，快速組合成新考卷
           </p>
         </div>
-        <SourceTab activeSource={source} onChange={handleSourceChange} />
+        <div className="flex items-center gap-2">
+          <SourceTab activeSource={source} onChange={handleSourceChange} />
+          {onOpenUploadExam && (
+            <button
+              type="button"
+              onClick={onOpenUploadExam}
+              className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-bold bg-[#004ac6] text-white hover:bg-[#003ea8] shadow-xs cursor-pointer transition-all"
+            >
+              <span className="material-symbols-outlined text-[16px]">upload_file</span>
+              <span>上傳題目</span>
+            </button>
+          )}
+        </div>
       </div>
 
       <AssemblySummaryBar
@@ -232,7 +283,7 @@ export default function QuestionSelectorPage({
           <span className="material-symbols-outlined text-[48px] text-[#737686]">folder_open</span>
           <h3 className="text-base font-bold text-[#191c1d]">私人題庫目前尚無題目 (0 題)</h3>
           <p className="text-xs text-[#737686] max-w-md">
-            您的個人試算表（test_bank）目前為空或尚未建立分頁。若您的試算表為全新空白表，可點擊下方按鈕進行授權並一鍵建立標準分頁。
+            您的個人試算表（test_bank）目前為空或尚未建立分頁。若您的試算表為全新空白表，可點擊下方按鈕進行授權並一鍵建立個人題庫。
           </p>
           <div className="flex flex-wrap items-center justify-center gap-2 mt-2">
             <button
@@ -241,7 +292,7 @@ export default function QuestionSelectorPage({
               disabled={isInitializingSheet}
               className="px-4 py-2 rounded-xl text-xs font-bold bg-[#004ac6] text-white hover:bg-[#003da6] transition-colors cursor-pointer shadow-xs disabled:opacity-50"
             >
-              {isInitializingSheet ? '正在建立標準分頁與標題…' : '🛠️ 一鍵在我的 Google Sheet 建立標準分頁'}
+              {isInitializingSheet ? '正在建立個人題庫…' : '🛠️ 一鍵建立個人題庫'}
             </button>
             <button
               type="button"
@@ -252,10 +303,17 @@ export default function QuestionSelectorPage({
             </button>
             <button
               type="button"
-              onClick={() => onNavigate ? onNavigate('upload') : (typeof window !== 'undefined' ? window.location.href = '/upload' : undefined)}
-              className="px-4 py-2 rounded-xl text-xs font-bold border border-[#c3c6d7] text-[#191c1d] hover:bg-[#f2f4f7] transition-colors cursor-pointer"
+              onClick={() => {
+                if (onOpenUploadExam) {
+                  onOpenUploadExam();
+                } else if (onNavigate) {
+                  onNavigate('user-selector');
+                }
+              }}
+              className="px-4 py-2 rounded-xl text-xs font-bold border border-[#c3c6d7] text-[#191c1d] hover:bg-[#f2f4f7] transition-colors cursor-pointer flex items-center gap-1.5"
             >
-              前往上傳題目
+              <span className="material-symbols-outlined text-[16px]">upload_file</span>
+              <span>前往上傳題目</span>
             </button>
           </div>
           {initSheetMessage && (
@@ -269,8 +327,27 @@ export default function QuestionSelectorPage({
           questions={currentQuestions}
           selectedIds={selectedIds}
           onToggleQuestion={handleToggle}
+          onToggleSelectAll={handleToggleSelectAll}
+          onPreview={(q) => setPreviewQuestion(q)}
         />
       )}
+      {/* 題目詳情預覽彈窗 */}
+      {previewQuestion && (
+        <QuestionDetailModal
+          question={previewQuestion}
+          onClose={() => setPreviewQuestion(null)}
+          onEdit={() => {}}
+        />
+      )}
+      {/* 自組考卷生成彈窗 */}
+      <ExamGenerationModal
+        isOpen={isExamModalOpen}
+        onClose={() => setIsExamModalOpen(false)}
+        selectedQuestions={selectedQuestions}
+        onExamCreated={handleExamCreated}
+        targetLabel="個人專屬試算表"
+        idPrefix="CUSTOM-"
+      />
     </div>
   );
 }
